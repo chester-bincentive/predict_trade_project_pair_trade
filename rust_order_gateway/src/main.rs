@@ -14,17 +14,17 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use alloy::signers::Signer as _;
 use alloy::signers::local::PrivateKeySigner;
+use base64::Engine as _;
+use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use futures_util::StreamExt as _;
+use hmac::{Hmac, Mac};
 use live_ledger::LiveLedger;
 use polymarket_client_sdk_v2::POLYGON;
 use polymarket_client_sdk_v2::auth::Normal;
 use polymarket_client_sdk_v2::auth::state::Authenticated;
-use polymarket_client_sdk_v2::clob::types::request::{
-    BalanceAllowanceRequest, OrdersRequest, TradesRequest,
-};
+use polymarket_client_sdk_v2::clob::types::request::{BalanceAllowanceRequest, OrdersRequest};
 use polymarket_client_sdk_v2::clob::types::{
     Amount, AssetType, OrderStatusType, OrderType, Side, SignatureType, SignedOrder, TickSize,
-    TradeStatusType,
 };
 use polymarket_client_sdk_v2::clob::ws::Client as WsClient;
 use polymarket_client_sdk_v2::clob::ws::WsMessage;
@@ -32,7 +32,9 @@ use polymarket_client_sdk_v2::clob::ws::types::response::{OrderMessageType, Trad
 use polymarket_client_sdk_v2::clob::{Client, Config};
 use polymarket_client_sdk_v2::error::Status;
 use polymarket_client_sdk_v2::types::{Address, B256, Decimal, U256};
+use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
+use sha2::Sha256;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Duration, sleep, timeout};
@@ -52,6 +54,8 @@ struct PreparedOrder {
 pub(crate) struct Engine {
     client: AuthenticatedClient,
     ws_client: polymarket_client_sdk_v2::clob::ws::Client<Authenticated<Normal>>,
+    http_client: reqwest::Client,
+    endpoint: String,
     signer: PrivateKeySigner,
     prepared: Mutex<HashMap<String, PreparedOrder>>,
     next_handle: AtomicU64,
@@ -81,16 +85,123 @@ fn order_status_string(status: &OrderStatusType) -> String {
     }
 }
 
-fn trade_status_string(status: &TradeStatusType) -> String {
-    match status {
-        TradeStatusType::Matched => "MATCHED".to_owned(),
-        TradeStatusType::Mined => "MINED".to_owned(),
-        TradeStatusType::Confirmed => "CONFIRMED".to_owned(),
-        TradeStatusType::Retrying => "RETRYING".to_owned(),
-        TradeStatusType::Failed => "FAILED".to_owned(),
-        TradeStatusType::Unknown(raw) => raw.trim().to_ascii_uppercase(),
-        other => other.to_string().trim().to_ascii_uppercase(),
+fn build_l2_signature(
+    secret: &str,
+    timestamp: i64,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> Result<String, String> {
+    let decoded_secret = URL_SAFE
+        .decode(secret)
+        .or_else(|_| URL_SAFE_NO_PAD.decode(secret))
+        .map_err(|error| format!("invalid L2 API secret encoding: {error}"))?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(&decoded_secret)
+        .map_err(|error| format!("invalid L2 HMAC key: {error}"))?;
+    let message = format!("{timestamp}{method}{path}{body}");
+    mac.update(message.as_bytes());
+    Ok(URL_SAFE.encode(mac.finalize().into_bytes()))
+}
+
+fn value_as_string(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(num)) => num.to_string(),
+        _ => String::new(),
     }
+}
+
+fn normalize_raw_trade_status(raw: &str) -> String {
+    let upper = raw.trim().to_ascii_uppercase();
+    upper
+        .strip_prefix("TRADE_STATUS_")
+        .unwrap_or(&upper)
+        .to_owned()
+}
+
+fn normalize_raw_timestamp(value: Option<&Value>) -> Value {
+    let Some(value) = value else {
+        return Value::Null;
+    };
+    if let Some(num) = value.as_i64() {
+        return json!(num);
+    }
+    if let Some(num) = value.as_f64() {
+        return json!(num);
+    }
+    if let Some(text) = value.as_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Value::Null;
+        }
+        if let Ok(parsed) = trimmed.parse::<i64>() {
+            return json!(parsed);
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+            return json!(dt.timestamp());
+        }
+        return json!(trimmed);
+    }
+    Value::Null
+}
+
+fn normalize_raw_trade_row(trade: &Value) -> Value {
+    let makers: Vec<Value> = trade
+        .get("maker_orders")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|maker| {
+                    json!({
+                        "order_id": value_as_string(maker.get("order_id")),
+                        "asset_id": value_as_string(maker.get("asset_id")),
+                        "matched_amount": value_as_string(maker.get("matched_amount")),
+                        "price": value_as_string(maker.get("price")),
+                        "side": value_as_string(maker.get("side")).to_ascii_uppercase(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let status = trade
+        .get("status")
+        .and_then(Value::as_str)
+        .map(normalize_raw_trade_status)
+        .unwrap_or_else(|| "UNKNOWN".to_owned());
+    json!({
+        "id": value_as_string(trade.get("id")),
+        "taker_order_id": value_as_string(trade.get("taker_order_id")),
+        "market": value_as_string(trade.get("market")),
+        "asset_id": value_as_string(trade.get("asset_id")),
+        "side": value_as_string(trade.get("side")).to_ascii_uppercase(),
+        "size": value_as_string(trade.get("size")),
+        "price": value_as_string(trade.get("price")),
+        "status": status,
+        "match_time": normalize_raw_timestamp(
+            trade.get("match_time").or_else(|| trade.get("matchtime"))
+        ),
+        "last_update": normalize_raw_timestamp(trade.get("last_update")),
+        "maker_orders": makers,
+    })
+}
+
+fn parse_raw_trades_page(body: &Value) -> (Vec<Value>, Option<String>) {
+    let raw_rows = if let Some(items) = body.get("data").and_then(Value::as_array) {
+        items.as_slice()
+    } else if let Some(items) = body.as_array() {
+        items.as_slice()
+    } else {
+        &[]
+    };
+    let rows = raw_rows.iter().map(normalize_raw_trade_row).collect();
+    let next_cursor = body
+        .get("next_cursor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cursor| !cursor.is_empty() && *cursor != "LTE=")
+        .map(str::to_owned);
+    (rows, next_cursor)
 }
 
 fn ws_trade_status_string(status: &TradeMessageStatus) -> String {
@@ -584,47 +695,73 @@ impl Engine {
     }
 
     pub(crate) async fn list_account_trades(&self, request: &Value) -> Result<Value, Value> {
-        let query = if let Some(condition) = request.get("condition_id").and_then(Value::as_str) {
+        let market_filter = if let Some(condition) = request.get("condition_id").and_then(Value::as_str)
+        {
             let market = B256::from_str(condition)
                 .map_err(|_| fail("invalid condition_id", None, "Validation"))?;
-            TradesRequest::builder().market(market).build()
+            Some(market.to_string())
         } else {
-            TradesRequest::default()
+            None
         };
+        // Query /data/trades directly with L2 auth headers and parse as untyped JSON.
+        // polymarket_client_sdk_v2 0.9.1 fails deserialization whenever CLOB V2 returns
+        // `"fee_rate_bps": ""` (empty string) on TradeResponse / MakerOrder.
+        let creds = self.client.credentials();
+        let address = self.client.address().to_checksum(None);
+        let api_key = creds.key().to_string();
+        let passphrase = creds.passphrase().expose_secret().to_owned();
+        let secret = creds.secret().expose_secret().to_owned();
+        let path = "/data/trades";
+        let url = format!("{}{path}", self.endpoint);
+
         let mut cursor: Option<String> = None;
         let mut rows = Vec::new();
         for _ in 0..50 {
-            let page = self
-                .client
-                .trades(&query, cursor)
+            let mut query_params: Vec<(&str, String)> = Vec::new();
+            if let Some(ref market) = market_filter {
+                query_params.push(("market", market.clone()));
+            }
+            if let Some(ref next_cursor) = cursor {
+                query_params.push(("next_cursor", next_cursor.clone()));
+            }
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs() as i64)
+                .unwrap_or(0);
+            let signature = build_l2_signature(&secret, timestamp, "GET", path, "")
+                .map_err(|error| fail(error, None, "Auth"))?;
+            let response = self
+                .http_client
+                .get(&url)
+                .query(&query_params)
+                .header("POLY_ADDRESS", &address)
+                .header("POLY_API_KEY", &api_key)
+                .header("POLY_PASSPHRASE", &passphrase)
+                .header("POLY_SIGNATURE", &signature)
+                .header("POLY_TIMESTAMP", timestamp.to_string())
+                .send()
                 .await
-                .map_err(|error| sdk_error(&error))?;
-            for trade in page.data {
-                let makers: Vec<Value> = trade
-                    .maker_orders
-                    .iter()
-                    .map(|maker| {
-                        json!({
-                            "order_id": maker.order_id, "asset_id": maker.asset_id.to_string(),
-                            "matched_amount": maker.matched_amount.to_string(),
-                            "price": maker.price.to_string(), "side": maker.side.to_string(),
-                        })
-                    })
-                    .collect();
-                rows.push(json!({
-                    "id": trade.id, "taker_order_id": trade.taker_order_id,
-                    "market": trade.market.to_string(), "asset_id": trade.asset_id.to_string(),
-                    "side": trade.side.to_string(), "size": trade.size.to_string(),
-                    "price": trade.price.to_string(),
-                    "status": trade_status_string(&trade.status),
-                    "match_time": trade.match_time.timestamp(),
-                    "last_update": trade.last_update.timestamp(), "maker_orders": makers,
-                }));
+                .map_err(|error| fail(format!("trades HTTP error: {error}"), None, "Transport"))?;
+            let status = response.status();
+            let text = response
+                .text()
+                .await
+                .map_err(|error| fail(format!("trades body read error: {error}"), None, "Transport"))?;
+            if !status.is_success() {
+                return Err(fail(
+                    format!("HTTP {}: {}", status.as_u16(), text.trim()),
+                    Some(status.as_u16()),
+                    "Status",
+                ));
             }
-            if page.next_cursor == "LTE=" || page.next_cursor.is_empty() {
-                break;
+            let body: Value = serde_json::from_str(&text)
+                .map_err(|error| fail(format!("trades JSON parse error: {error}"), None, "Parse"))?;
+            let (mut page_rows, next_cursor) = parse_raw_trades_page(&body);
+            rows.append(&mut page_rows);
+            match next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
             }
-            cursor = Some(page.next_cursor);
         }
         Ok(json!({"trades": rows}))
     }
@@ -797,6 +934,10 @@ async fn build_engine(runtime_owner: bool) -> Result<Engine, Box<dyn std::error:
     } else {
         None
     };
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let normalized_endpoint = endpoint.trim_end_matches('/').to_owned();
     eprintln!(
         "RUST_CLOB_GATEWAY_READY wallet_type={} wallet={}",
         wallet_type, wallet
@@ -804,6 +945,8 @@ async fn build_engine(runtime_owner: bool) -> Result<Engine, Box<dyn std::error:
     Ok(Engine {
         client,
         ws_client,
+        http_client,
+        endpoint: normalized_endpoint,
         signer,
         prepared: Mutex::new(HashMap::new()),
         next_handle: AtomicU64::new(1),
@@ -1117,10 +1260,8 @@ mod sdk_mapping_tests {
             )),
             "canceled_market_resolved"
         );
-        assert_eq!(
-            trade_status_string(&TradeStatusType::Unknown("failed".to_owned())),
-            "FAILED"
-        );
+        assert_eq!(normalize_raw_trade_status("failed"), "FAILED");
+        assert_eq!(normalize_raw_trade_status("TRADE_STATUS_MATCHED"), "MATCHED");
         assert_eq!(
             ws_trade_status_string(&TradeMessageStatus::Unknown("confirmed".to_owned())),
             "CONFIRMED"
@@ -1129,6 +1270,54 @@ mod sdk_mapping_tests {
             ws_order_msg_type_string(&OrderMessageType::Unknown("PLACEMENT".to_owned())),
             "placement"
         );
+    }
+
+    #[test]
+    fn raw_trades_page_tolerates_empty_fee_rate_bps() {
+        let body = json!({
+            "data": [{
+                "id": "trade-1",
+                "taker_order_id": "0xorder1",
+                "market": "0xcond",
+                "asset_id": "12345",
+                "side": "BUY",
+                "size": "5",
+                "fee_rate_bps": "",
+                "price": "0.42",
+                "status": "TRADE_STATUS_CONFIRMED",
+                "match_time": "1796661334",
+                "last_update": "1796661335",
+                "maker_orders": [{
+                    "order_id": "0xmaker1",
+                    "asset_id": "12345",
+                    "matched_amount": "5",
+                    "price": "0.42",
+                    "fee_rate_bps": "",
+                    "side": "sell"
+                }]
+            }],
+            "next_cursor": "LTE="
+        });
+        let (rows, next_cursor) = parse_raw_trades_page(&body);
+        assert!(next_cursor.is_none());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "trade-1");
+        assert_eq!(rows[0]["status"], "CONFIRMED");
+        assert_eq!(rows[0]["match_time"], 1796661334);
+        assert_eq!(rows[0]["maker_orders"][0]["order_id"], "0xmaker1");
+        assert_eq!(rows[0]["maker_orders"][0]["side"], "SELL");
+    }
+
+    #[test]
+    fn l2_signature_matches_url_safe_base64_hmac() {
+        let secret = URL_SAFE.encode(b"test-secret-key-bytes");
+        let sig = build_l2_signature(&secret, 1_700_000_000, "GET", "/data/trades", "").unwrap();
+        assert!(!sig.is_empty());
+        assert!(!sig.contains('+'));
+        assert!(!sig.contains('/'));
+        // Deterministic for identical inputs
+        let sig2 = build_l2_signature(&secret, 1_700_000_000, "GET", "/data/trades", "").unwrap();
+        assert_eq!(sig, sig2);
     }
 
     #[test]

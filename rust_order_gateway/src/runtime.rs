@@ -323,8 +323,25 @@ struct Fill {
 
 struct ReconcileData {
     order: Option<Value>,
+    order_not_found: bool,
     fills: Vec<Fill>,
     complete: bool,
+}
+
+fn is_order_not_found_error(error: &Value) -> bool {
+    let status = error
+        .get("error")
+        .and_then(|e| e.get("status"))
+        .and_then(Value::as_u64);
+    if status == Some(404) {
+        return true;
+    }
+    let msg = error_message(error).to_ascii_lowercase();
+    msg.contains("unable to find")
+        || msg.contains("not found")
+        || msg.contains("doesn't exist")
+        || msg.contains("does not exist")
+        || msg.contains("can't be found")
 }
 
 async fn reconcile_order(
@@ -343,11 +360,13 @@ async fn reconcile_order(
     );
     let complete = order.as_ref().is_ok_and(|r| r.as_ref().is_ok())
         && trades.as_ref().is_ok_and(|r| r.as_ref().is_ok());
+    let mut order_not_found = false;
     let order = match order {
         Ok(Ok(value)) => Some(value),
         Ok(Err(error)) => {
+            order_not_found = is_order_not_found_error(&error);
             eprintln!(
-                "RUST_GET_ORDER_RECONCILE_ERROR order_id={order_id} error={}",
+                "RUST_GET_ORDER_RECONCILE_ERROR order_id={order_id} not_found={order_not_found} error={}",
                 error_message(&error)
             );
             None
@@ -462,17 +481,11 @@ async fn reconcile_order(
             }
         }
     }
-    if !complete {
-        return Ok(ReconcileData {
-            order,
-            fills,
-            complete: false,
-        });
-    }
     Ok(ReconcileData {
         order,
+        order_not_found,
         fills,
-        complete: true,
+        complete,
     })
 }
 
@@ -4387,8 +4400,28 @@ impl Runtime {
             .and_then(parse_number)
             .unwrap_or(0.0);
         let filled_qty = filled.max(0.0);
+        let now = epoch_seconds();
+        let missing_is_terminal = if data.order_not_found {
+            if phase == "ENTRY" {
+                position.last_cancel_epoch > 0.0
+                    || now >= position.market_end
+                    || position
+                        .entry_order_ack_epoch
+                        .or(position.entry_order_created)
+                        .is_some_and(|at| now >= at + self.settings.buy_ttl_seconds + 5.0)
+            } else {
+                now >= position.market_end
+                    || position
+                        .exit_order_created
+                        .is_some_and(|at| now >= at + 5.0)
+            }
+        } else {
+            false
+        };
+        let effective_complete = data.complete || missing_is_terminal;
         if phase == "ENTRY" {
-            let terminal = order_terminal(&status, reported, filled_qty, position.requested_shares);
+            let terminal = missing_is_terminal
+                || order_terminal(&status, reported, filled_qty, position.requested_shares);
             position.entry_filled = filled_qty;
             position.entry_cost = notional;
             position.entry_fee = fee_for(filled_qty, notional, self.settings.fee_coefficient);
@@ -4396,19 +4429,21 @@ impl Runtime {
                 position.entry_fill_epoch = first_fill;
             }
             if filled_qty <= 1e-9
-                && is_zero_fill_terminal(&status)
+                && (is_zero_fill_terminal(&status) || missing_is_terminal)
                 && reported <= 1e-9
-                && data.complete
+                && effective_complete
             {
                 position.entry_order_state = "ZERO_FILL_CONFIRMED".into();
                 position.status = "NO_POSITION".into();
+                position.closed_at = Some(iso_epoch(now));
+                position.net_pnl = Some(0.0);
                 let _ = transition_intent(
                     self.db_path.clone(),
                     position.entry_intent_id.clone().unwrap_or_default(),
                     "ZERO_FILL_CONFIRMED".into(),
                     "LIVE_GTC_NO_FILL".into(),
                     Some(order_id.to_owned()),
-                    json!({"order_status":status,"size_matched":reported}),
+                    json!({"order_status":status,"order_not_found":data.order_not_found,"size_matched":reported}),
                 )
                 .await;
             } else if filled_qty > 1e-9 {
@@ -4436,7 +4471,7 @@ impl Runtime {
                         }
                         .into(),
                         Some(order_id.to_owned()),
-                        json!({"order_status":status,"filled_shares":filled_qty,"notional":notional}),
+                        json!({"order_status":status,"order_not_found":data.order_not_found,"filled_shares":filled_qty,"notional":notional}),
                     )
                     .await;
                 }
@@ -4445,12 +4480,13 @@ impl Runtime {
                 position.status = "ENTRY_RECONCILIATION_PENDING".into();
             }
         } else {
-            let terminal = order_terminal(
-                &status,
-                reported,
-                filled_qty,
-                position.exit_requested_shares.max(position.remaining()),
-            );
+            let terminal = missing_is_terminal
+                || order_terminal(
+                    &status,
+                    reported,
+                    filled_qty,
+                    position.exit_requested_shares.max(position.remaining()),
+                );
             let old_order_qty = position.exit_current_order_filled;
             let old_order_notional = position.exit_current_order_value;
             let delta_qty = filled_qty - old_order_qty;
@@ -4467,7 +4503,7 @@ impl Runtime {
             position.exit_fee = (position.exit_fee + fee_delta).max(0.0);
             position.exit_current_order_filled = filled_qty;
             position.exit_current_order_value = notional;
-            if terminal && (data.complete || position.remaining() <= 1e-8) {
+            if terminal && (effective_complete || position.remaining() <= 1e-8) {
                 let prior_intent = position.exit_intent_id.clone();
                 position.exit_order_state = if filled_qty <= 1e-9 {
                     "ZERO_FILL_CONFIRMED"
@@ -4494,7 +4530,7 @@ impl Runtime {
                 if let Some(intent_id) = prior_intent {
                     let _=transition_intent(self.db_path.clone(),intent_id,
                     position.exit_order_state.clone(),"LIVE_EXIT_RECONCILED".into(),Some(order_id.to_owned()),
-                    json!({"order_status":status,"filled_shares":filled_qty,"remaining_shares":position.remaining()})).await;
+                    json!({"order_status":status,"order_not_found":data.order_not_found,"filled_shares":filled_qty,"remaining_shares":position.remaining()})).await;
                 }
             } else {
                 position.exit_order_state = "RECONCILIATION_PENDING".into();
@@ -4513,7 +4549,7 @@ impl Runtime {
                 }
             }
         }
-        if !data.complete {
+        if !effective_complete {
             let outcome_is_proven = if phase == "ENTRY" {
                 position.entry_filled + 1e-8 >= position.requested_shares
             } else {
@@ -4582,14 +4618,77 @@ impl Runtime {
                 .clone()
                 .filter(|_| !is_entry_terminal(&position.entry_order_state))
             {
-                self.start_reconcile(trade_id, "ENTRY", order_id);
+                if now >= position.market_end + 60.0 {
+                    if let Some(mut expired) = self.positions.get(&trade_id).cloned() {
+                        if expired.entry_filled <= 1e-9 {
+                            expired.entry_order_state = "ZERO_FILL_CONFIRMED".into();
+                            expired.status = "NO_POSITION".into();
+                            expired.closed_at = Some(iso_epoch(now));
+                            expired.net_pnl = Some(0.0);
+                        } else {
+                            expired.entry_order_state = if expired.entry_filled + 1e-8
+                                >= expired.requested_shares
+                            {
+                                "FILLED"
+                            } else {
+                                "CANCELED_PARTIAL"
+                            }
+                            .into();
+                            if expired.remaining() > 1e-9 && expired.exit_order_id.is_none() {
+                                expired.status = "SETTLEMENT_PENDING".into();
+                            }
+                        }
+                        eprintln!(
+                            "RUST_ORDER_RECONCILE_EXPIRED trade_id={trade_id} phase=ENTRY order_id={order_id} market={} status={}",
+                            expired.market_key, expired.status
+                        );
+                        self.positions.insert(trade_id, expired.clone());
+                        let _ = save_position(self.db_path.clone(), expired).await;
+                    }
+                } else {
+                    self.start_reconcile(trade_id, "ENTRY", order_id);
+                }
             }
             if let Some(order_id) = position
                 .exit_order_id
                 .clone()
                 .filter(|_| !is_exit_terminal(&position.exit_order_state))
             {
-                self.start_reconcile(trade_id, "EXIT", order_id);
+                if now >= position.market_end + 60.0 {
+                    if let Some(mut expired) = self.positions.get(&trade_id).cloned() {
+                        expired.exit_order_state = if expired.exit_current_order_filled > 1e-9 {
+                            "PARTIALLY_FILLED_CANCELLED"
+                        } else {
+                            "ZERO_FILL_CONFIRMED"
+                        }
+                        .into();
+                        expired.exit_order_id = None;
+                        expired.exit_intent_id = None;
+                        expired.status = if expired.remaining() > 1e-9 {
+                            "SETTLEMENT_PENDING"
+                        } else {
+                            "CLOSED"
+                        }
+                        .into();
+                        if expired.status == "CLOSED" && expired.closed_at.is_none() {
+                            expired.closed_at = Some(iso_epoch(now));
+                            expired.net_pnl = Some(
+                                expired.exit_value
+                                    - expired.exit_fee
+                                    - expired.entry_cost
+                                    - expired.entry_fee,
+                            );
+                        }
+                        eprintln!(
+                            "RUST_ORDER_RECONCILE_EXPIRED trade_id={trade_id} phase=EXIT order_id={order_id} market={} status={}",
+                            expired.market_key, expired.status
+                        );
+                        self.positions.insert(trade_id, expired.clone());
+                        let _ = save_position(self.db_path.clone(), expired).await;
+                    }
+                } else {
+                    self.start_reconcile(trade_id, "EXIT", order_id);
+                }
             }
             if position.entry_order_id.is_none()
                 && matches!(
@@ -5056,5 +5155,18 @@ mod journal_tests {
         assert!(order_terminal("expired", 0.0, 0.0, 5.0));
         assert!(!order_terminal("live", 0.0, 0.0, 5.0));
         assert!(order_terminal("matched", 5.0, 5.0, 5.0));
+    }
+
+    #[test]
+    fn detects_order_not_found_errors() {
+        assert!(is_order_not_found_error(&json!({
+            "error": {"status": 404, "message": "Unable to find requested resource"}
+        })));
+        assert!(is_order_not_found_error(&json!({
+            "error": {"status": 400, "message": "order can't be found - already canceled or matched"}
+        })));
+        assert!(!is_order_not_found_error(&json!({
+            "error": {"status": 500, "message": "internal server error"}
+        })));
     }
 }

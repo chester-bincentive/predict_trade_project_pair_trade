@@ -2836,12 +2836,14 @@ name = "pair_order_gateway"
 version = "0.1.0"
 dependencies = [
  "alloy",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "hmac",
  "polymarket_client_sdk_v2",
  "reqwest",
  "rusqlite",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2",

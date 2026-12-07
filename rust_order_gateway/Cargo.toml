@@ -16,5 +16,7 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["json", "
 tokio-tungstenite = { version = "=0.29.0", features = ["rustls-tls-webpki-roots"] }
 hmac = "=0.12.1"
 sha2 = "=0.10.9"
+base64 = "0.22"
+secrecy = "0.10.3"
 url = "=2.5.9"
 chrono = { version = "0.4", features = ["serde"] }

@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, sleep, timeout};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest as _, http::HeaderValue},
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -852,8 +855,17 @@ async fn run_binance_stream(
             return;
         }
         let connected_at = std::time::Instant::now();
-        match api.websocket_url(&ids) {
-            Ok(url) => match timeout(Duration::from_secs(10), connect_async(url)).await {
+        let ws_request = api.websocket_url(&ids).and_then(|url| {
+            let mut request = url
+                .into_client_request()
+                .map_err(|_| "failed to build signed Binance WebSocket request".to_owned())?;
+            let api_key_header = HeaderValue::from_str(&api.key)
+                .map_err(|_| "BINANCE_API_KEY is not a valid WebSocket header".to_owned())?;
+            request.headers_mut().insert("X-MBX-APIKEY", api_key_header);
+            Ok(request)
+        });
+        match ws_request {
+            Ok(request) => match timeout(Duration::from_secs(10), connect_async(request)).await {
                 Ok(Ok((mut socket, _))) => {
                     let _ = tx
                         .send(FeedEvent::StreamState {
@@ -863,14 +875,15 @@ async fn run_binance_stream(
                         })
                         .await;
                     delay = 1;
-                    let mut ping_ticker = interval(Duration::from_secs(15));
+                    let mut ping_ticker = interval(Duration::from_secs(25));
                     ping_ticker.tick().await;
                     let mut last_rx = std::time::Instant::now();
+                    let mut last_update_ms: HashMap<&'static str, i64> = HashMap::new();
                     loop {
                         tokio::select! {
                             _ = cancel.changed() => { let _ = socket.close(None).await; return; }
                             _ = ping_ticker.tick() => {
-                                if last_rx.elapsed() >= Duration::from_secs(30) {
+                                if last_rx.elapsed() >= Duration::from_secs(45) {
                                     eprintln!("BINANCE_WS_HEARTBEAT_TIMEOUT elapsed_s={:.1}; reconnecting", last_rx.elapsed().as_secs_f64());
                                     break;
                                 }
@@ -881,7 +894,23 @@ async fn run_binance_stream(
                             message = socket.next() => match message {
                                 Some(Ok(Message::Text(raw))) => {
                                     last_rx = std::time::Instant::now();
-                                    if let Err(error) = parse_binance_ws(&raw, &pair, &id_outcomes, shared, &tx).await { eprintln!("BINANCE_WS_PARSE_ERROR {error}"); }
+                                    if raw.trim().eq_ignore_ascii_case("PING") {
+                                        let _ = socket.send(Message::Text("PONG".into())).await;
+                                        continue;
+                                    }
+                                    if raw.trim().eq_ignore_ascii_case("PONG") {
+                                        continue;
+                                    }
+                                    match parse_binance_ws(&raw, &pair, &id_outcomes, shared, &mut last_update_ms, &tx).await {
+                                        Ok(()) => {}
+                                        Err(error) if error.starts_with("COMMAND_FAILED") => {
+                                            eprintln!("BINANCE_WS_SUBSCRIPTION_ERROR {error}; reconnecting");
+                                            break;
+                                        }
+                                        Err(error) => {
+                                            eprintln!("BINANCE_WS_PARSE_ERROR {error}");
+                                        }
+                                    }
                                 }
                                 Some(Ok(Message::Ping(data))) => {
                                     last_rx = std::time::Instant::now();
@@ -949,80 +978,155 @@ async fn parse_binance_ws(
     pair: &MarketPair,
     outcomes: &HashMap<String, &'static str>,
     shared: bool,
+    last_update_ms: &mut HashMap<&'static str, i64>,
     tx: &mpsc::Sender<FeedEvent>,
 ) -> Result<(), String> {
-    let root: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
-    let envelope = root.get("data").unwrap_or(&root);
-    let decoded;
-    let payload = if let Some(text) = envelope.as_str() {
-        decoded = serde_json::from_str::<Value>(text).map_err(|e| e.to_string())?;
-        &decoded
-    } else {
-        envelope
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("PING")
+        || trimmed.eq_ignore_ascii_case("PONG")
+    {
+        return Ok(());
+    }
+    let root: Value = serde_json::from_str(trimmed)
+        .map_err(|error| format!("{error} (raw_prefix={:?})", &trimmed[..trimmed.len().min(80)]))?;
+    let messages = match root {
+        Value::Array(items) => items,
+        single => vec![single],
     };
-    let updates = payload
-        .as_array()
-        .cloned()
-        .unwrap_or_else(|| vec![payload.clone()]);
-    for update in updates {
-        if value_string_any(&update, &["msgType"]).as_deref() != Some("orderbook") {
+    for message in messages {
+        if !message.is_object() {
             continue;
         }
-        let Some(market_id) = value_string_any(&update, &["marketId", "market_id"]) else {
-            continue;
-        };
-        let Some(outcome) = outcomes.get(&market_id) else {
-            continue;
-        };
-        let source_epoch = value_epoch_any(&update, &["updateTimestampMs", "timestamp"]);
-        let token_id = if *outcome == "UP" {
-            pair.binance.up_token.clone()
+        let msg_type = value_string_any(&message, &["type"])
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let envelope = message.get("data").unwrap_or(&message);
+        let decoded;
+        let payload = if let Some(text) = envelope.as_str() {
+            let inner = text.trim();
+            if inner.is_empty()
+                || inner.eq_ignore_ascii_case("SUCCESS")
+                || inner.eq_ignore_ascii_case("OK")
+                || inner.eq_ignore_ascii_case("PONG")
+                || inner.eq_ignore_ascii_case("PING")
+            {
+                if msg_type == "COMMAND" {
+                    let code = value_string_any(&message, &["code"])
+                        .and_then(|c| c.parse::<i64>().ok());
+                    if let Some(code) = code.filter(|c| *c != 0) {
+                        return Err(format!("COMMAND_FAILED code={code} data={inner}"));
+                    }
+                }
+                continue;
+            }
+            match serde_json::from_str::<Value>(inner) {
+                Ok(value) => {
+                    decoded = value;
+                    &decoded
+                }
+                Err(error) => {
+                    if msg_type == "COMMAND" {
+                        let code = value_string_any(&message, &["code"])
+                            .and_then(|c| c.parse::<i64>().ok());
+                        if code == Some(0) {
+                            continue;
+                        }
+                        if let Some(code) = code {
+                            return Err(format!(
+                                "COMMAND_FAILED code={code} data={:?}",
+                                &inner[..inner.len().min(80)]
+                            ));
+                        }
+                    }
+                    return Err(format!(
+                        "envelope data JSON error: {error} (type={msg_type} data_prefix={:?})",
+                        &inner[..inner.len().min(80)]
+                    ));
+                }
+            }
         } else {
-            pair.binance.down_token.clone()
+            envelope
         };
-        let bids = parse_levels(update.get("bids"), true);
-        let asks = parse_levels(update.get("asks"), false);
-        let update = BookUpdate {
-            venue: "binance",
-            market_key: pair.binance.key.clone(),
-            outcome,
-            token_id: token_id.clone(),
-            received_epoch: epoch_seconds(),
-            source_epoch,
-            payload: BookPayload::Snapshot {
-                bids: bids.clone(),
-                asks: asks.clone(),
-            },
-        };
-        let _ = tx.send(FeedEvent::Book(update)).await;
-        if shared && *outcome == "UP" {
-            let down_bids = asks
-                .iter()
-                .map(|l| Level {
-                    price: 1.0 - l.price,
-                    size: l.size,
-                })
-                .collect();
-            let down_asks = bids
-                .iter()
-                .map(|l| Level {
-                    price: 1.0 - l.price,
-                    size: l.size,
-                })
-                .collect();
-            let down = BookUpdate {
+        let updates = payload
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| vec![payload.clone()]);
+        for update in updates {
+            if value_string_any(&update, &["msgType"]).as_deref() != Some("orderbook") {
+                continue;
+            }
+            let Some(market_id) = value_string_any(&update, &["marketId", "market_id"]) else {
+                continue;
+            };
+            let Some(outcome) = outcomes.get(&market_id) else {
+                continue;
+            };
+            if let Some(update_ms) = value_f64(
+                update
+                    .get("updateTimestampMs")
+                    .or_else(|| update.get("timestamp")),
+            )
+            .map(|v| v as i64)
+            {
+                if last_update_ms
+                    .get(outcome)
+                    .is_some_and(|prev| update_ms < *prev)
+                {
+                    continue;
+                }
+                last_update_ms.insert(outcome, update_ms);
+            }
+            let source_epoch = value_epoch_any(&update, &["updateTimestampMs", "timestamp"]);
+            let token_id = if *outcome == "UP" {
+                pair.binance.up_token.clone()
+            } else {
+                pair.binance.down_token.clone()
+            };
+            let bids = parse_levels(update.get("bids"), true);
+            let asks = parse_levels(update.get("asks"), false);
+            let update = BookUpdate {
                 venue: "binance",
                 market_key: pair.binance.key.clone(),
-                outcome: "DOWN",
-                token_id: pair.binance.down_token.clone(),
+                outcome,
+                token_id: token_id.clone(),
                 received_epoch: epoch_seconds(),
                 source_epoch,
                 payload: BookPayload::Snapshot {
-                    bids: down_bids,
-                    asks: down_asks,
+                    bids: bids.clone(),
+                    asks: asks.clone(),
                 },
             };
-            let _ = tx.send(FeedEvent::Book(down)).await;
+            let _ = tx.send(FeedEvent::Book(update)).await;
+            if shared && *outcome == "UP" {
+                let down_bids = asks
+                    .iter()
+                    .map(|l| Level {
+                        price: 1.0 - l.price,
+                        size: l.size,
+                    })
+                    .collect();
+                let down_asks = bids
+                    .iter()
+                    .map(|l| Level {
+                        price: 1.0 - l.price,
+                        size: l.size,
+                    })
+                    .collect();
+                let down = BookUpdate {
+                    venue: "binance",
+                    market_key: pair.binance.key.clone(),
+                    outcome: "DOWN",
+                    token_id: pair.binance.down_token.clone(),
+                    received_epoch: epoch_seconds(),
+                    source_epoch,
+                    payload: BookPayload::Snapshot {
+                        bids: down_bids,
+                        asks: down_asks,
+                    },
+                };
+                let _ = tx.send(FeedEvent::Book(down)).await;
+            }
         }
     }
     Ok(())
@@ -1140,4 +1244,81 @@ fn redact(message: &str, key: &str, secret: &str) -> String {
         .chars()
         .take(240)
         .collect()
+}
+
+#[cfg(test)]
+mod binance_ws_tests {
+    use super::*;
+
+    fn sample_pair() -> MarketPair {
+        MarketPair {
+            polymarket: Market {
+                key: "btc-updown-5m-1000".into(),
+                start_epoch: 1000.0,
+                end_epoch: 1300.0,
+                up_token: "1".into(),
+                down_token: "2".into(),
+                up_market_id: None,
+                down_market_id: None,
+                condition_id: Some("0x01".into()),
+            },
+            binance: Market {
+                key: "topic-1".into(),
+                start_epoch: 1000.0,
+                end_epoch: 1300.0,
+                up_token: "b_up".into(),
+                down_token: "b_down".into(),
+                up_market_id: Some("m1".into()),
+                down_market_id: Some("m1".into()),
+                condition_id: None,
+            },
+            start_skew_seconds: 0.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn handles_command_acks_arrays_and_orderbooks() {
+        let pair = sample_pair();
+        let outcomes = HashMap::from([("m1".to_owned(), "UP")]);
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut last_ms = HashMap::new();
+
+        // Command ACK with non-JSON "SUCCESS" data must not error.
+        parse_binance_ws(
+            r#"{"type":"COMMAND","code":"000000","data":"SUCCESS"}"#,
+            &pair,
+            &outcomes,
+            true,
+            &mut last_ms,
+            &tx,
+        )
+        .await
+        .unwrap();
+
+        // Plain PONG must not error.
+        parse_binance_ws("PONG", &pair, &outcomes, true, &mut last_ms, &tx)
+            .await
+            .unwrap();
+
+        // Non-zero command code must surface COMMAND_FAILED for reconnect.
+        let err = parse_binance_ws(
+            r#"{"type":"COMMAND","code":"100001","data":"INVALID_KEY"}"#,
+            &pair,
+            &outcomes,
+            true,
+            &mut last_ms,
+            &tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("COMMAND_FAILED"));
+
+        // Array envelope with stringified JSON orderbook emits UP + complementary DOWN.
+        let frame = r#"[{"type":"DATA","data":"{\"msgType\":\"orderbook\",\"marketId\":\"m1\",\"updateTimestampMs\":1700000000000,\"bids\":[[\"0.45\",\"10\"]],\"asks\":[[\"0.55\",\"12\"]]}"}]"#;
+        parse_binance_ws(frame, &pair, &outcomes, true, &mut last_ms, &tx)
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+    }
 }

@@ -1924,7 +1924,12 @@ pub async fn run(engine: Arc<Engine>, mut user_rx: mpsc::Receiver<Value>) -> Res
             position.exit_order_id
         );
         if position.status == "OPEN" || position.status.starts_with("UNRESOLVED") {
-            if position.entry_order_id.is_some() && !is_entry_terminal(&position.entry_order_state)
+            if position.entry_filled + 1e-8 >= position.requested_shares
+                && position.requested_shares > 0.0
+            {
+                position.entry_order_state = "FILLED".to_owned();
+            } else if position.entry_order_id.is_some()
+                && !is_entry_terminal(&position.entry_order_state)
             {
                 position.entry_order_state = "RECONCILIATION_PENDING".to_owned();
             }
@@ -2764,11 +2769,13 @@ impl Runtime {
         let Some(mut position) = self.positions.get(&trade_id).cloned() else {
             return;
         };
+        let entry_fully_filled = position.requested_shares > 0.0
+            && position.entry_filled + 1e-8 >= position.requested_shares;
         if position.trade_mode.skips_exits()
             || !position.exit_triggered
             || position.status != "OPEN"
             || position.remaining() <= 1e-9
-            || !is_entry_terminal(&position.entry_order_state)
+            || (!is_entry_terminal(&position.entry_order_state) && !entry_fully_filled)
             || position.exit_order_id.is_some()
             || position.exit_order_state == "PREPARING"
             || position.exit_order_state == "POSTING"
@@ -4333,18 +4340,24 @@ impl Runtime {
                 eprintln!(
                     "RUST_RECONCILIATION_RETRY trade_id={trade_id} phase={phase} order_id={order_id} error={error}"
                 );
-                let state = if phase == "ENTRY" {
-                    "RECONCILIATION_PENDING"
-                } else {
-                    "RECONCILIATION_PENDING"
-                };
                 if phase == "ENTRY" {
-                    position.entry_order_state = state.into();
-                } else {
-                    position.exit_order_state = state.into();
+                    let already_filled = position.requested_shares > 0.0
+                        && position.entry_filled + 1e-8 >= position.requested_shares;
+                    if already_filled {
+                        position.entry_order_state = "FILLED".into();
+                    } else if !is_entry_terminal(&position.entry_order_state) {
+                        position.entry_order_state = "RECONCILIATION_PENDING".into();
+                    }
+                } else if position.remaining() <= 1e-8 {
+                    position.exit_order_state = "FILLED".into();
+                } else if !is_exit_terminal(&position.exit_order_state) {
+                    position.exit_order_state = "RECONCILIATION_PENDING".into();
                 }
                 self.positions.insert(trade_id, position.clone());
-                let _ = save_position(self.db_path.clone(), position).await;
+                let _ = save_position(self.db_path.clone(), position.clone()).await;
+                if position.status == "OPEN" && position.exit_triggered {
+                    self.maybe_start_exit(trade_id).await;
+                }
                 return;
             }
         };

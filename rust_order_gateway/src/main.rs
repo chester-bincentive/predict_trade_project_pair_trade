@@ -145,6 +145,15 @@ fn sdk_error(error: &polymarket_client_sdk_v2::error::Error) -> Value {
     failure
 }
 
+/// Matches official Python SDK `polymarket._internal.protocol.is_v2_position_id`:
+/// protocol V2 position IDs have reserved bits [40..104) all zero and must use
+/// `OrderBuilder::position_id` (Exchange V3 / EIP-712 version "3") rather than
+/// `OrderBuilder::token_id` (Exchange V2 / version "2").
+fn is_v2_position_id(asset_id: U256) -> bool {
+    let reserved_mask: U256 = U256::from(u64::MAX) << 40usize;
+    (asset_id & reserved_mask).is_zero()
+}
+
 fn decimal_string(value: &Value, key: &str) -> Result<String, String> {
     let raw = value
         .get(key)
@@ -289,10 +298,13 @@ impl Engine {
             .get("post_only")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let signable = self
-            .client
-            .limit_order()
-            .token_id(token_id)
+        let limit_builder = self.client.limit_order();
+        let limit_builder = if is_v2_position_id(token_id) {
+            limit_builder.position_id(token_id)
+        } else {
+            limit_builder.token_id(token_id)
+        };
+        let signable = limit_builder
             .side(side)
             .price(price)
             .size(size)
@@ -376,10 +388,13 @@ impl Engine {
         }
 
         let amount = Amount::usdc(amount_decimal).map_err(|error| sdk_error(&error))?;
-        let signable = self
-            .client
-            .market_order()
-            .token_id(token_id)
+        let market_builder = self.client.market_order();
+        let market_builder = if is_v2_position_id(token_id) {
+            market_builder.position_id(token_id)
+        } else {
+            market_builder.token_id(token_id)
+        };
+        let signable = market_builder
             .side(Side::Buy)
             .amount(amount)
             .price(max_price)
@@ -1138,5 +1153,24 @@ mod sdk_mapping_tests {
             "order already exists"
         ));
         assert!(!is_definitive_http_rejection(Some(500), "internal error"));
+    }
+
+    #[test]
+    fn v2_position_id_detection_matches_python_sdk() {
+        let v2_pos_up = U256::from_str(
+            "580100336474795429441288655813178360471546989889966138122937423598389821440",
+        )
+        .unwrap();
+        let v2_pos_down = U256::from_str(
+            "871096192764456230190646862983092992340449583850317301110097217078194864129",
+        )
+        .unwrap();
+        let legacy_token = U256::from_str(
+            "106585164761922456203746651621390029417453862034640469075081961934906147433548",
+        )
+        .unwrap();
+        assert!(is_v2_position_id(v2_pos_up));
+        assert!(is_v2_position_id(v2_pos_down));
+        assert!(!is_v2_position_id(legacy_token));
     }
 }

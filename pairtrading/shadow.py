@@ -325,6 +325,8 @@ class ShadowEngine:
                     print(f"PROCESS LOCK TIMING RECORD ERROR ({type(exc).__name__})", flush=True)
 
     async def process_async(self, snapshot: PairSnapshot, *, evaluate_signals: bool = True) -> str:
+        if evaluate_signals:
+            self._queue_live_quote_presigns(snapshot)
         async with self._timed_process_lock(
             "process_async", market_key=snapshot.market_key,
             details={"evaluate_signals": evaluate_signals},
@@ -332,6 +334,42 @@ class ShadowEngine:
             return await self._process_async_unlocked(
                 snapshot, evaluate_signals=evaluate_signals,
             )
+
+    def _queue_live_quote_presigns(self, snapshot: PairSnapshot) -> None:
+        if self.live_executor is None or self.active is not None:
+            return
+        market = snapshot.polymarket
+        if (snapshot.end_at - snapshot.captured_at).total_seconds() <= self.settings.min_market_time_left_seconds:
+            return
+        tick = self.live_executor.verified_tick_size(str(market.condition_id or ""))
+        if tick is None or market.end_ns <= time.time_ns():
+            return
+        for outcome, asset_id in (("UP", market.up_asset_id), ("DOWN", market.down_asset_id)):
+            book = snapshot.books.get(("polymarket", outcome))
+            if (
+                book is None or book.best_ask is None
+                or book.age_seconds(snapshot.captured_at) > self.settings.live_max_book_age_seconds
+            ):
+                continue
+            task = asyncio.create_task(
+                self.live_executor.prepare_exact_buy_order(
+                    market=market, asset_id=str(asset_id),
+                    shares=self.settings.min_shares, best_ask=book.best_ask.price,
+                    tick_size=tick, offset_ticks=self.settings.live_buy_price_offset_ticks,
+                ),
+                name=f"live-buy-presign-{market.slug}-{outcome.lower()}",
+            )
+            self._live_presign_tasks.add(task)
+
+            def finish(done: asyncio.Task[Any]) -> None:
+                self._live_presign_tasks.discard(done)
+                if done.cancelled():
+                    return
+                error = done.exception()
+                if error is not None:
+                    print(f"LIVE BUY PRESIGN ERROR ({type(error).__name__})", flush=True)
+
+            task.add_done_callback(finish)
 
     async def _process_async_unlocked(
         self, snapshot: PairSnapshot, *, evaluate_signals: bool = True,
@@ -650,6 +688,35 @@ class ShadowEngine:
                filled: float | None = None, notional: float | None = None, fee: float | None = None,
                book: Book | None = None, snapshot_id: int | None = None,
                order: dict[str, Any] | None = None, details: dict[str, Any] | None = None) -> None:
+        intent_id = "" if order is None else str(order.get("live_order_intent_key") or "")
+        intent_state = self._live_intent_state(
+            status, filled=filled, requested=requested,
+        ) if self.live_executor is not None else None
+        if intent_id and intent_state is not None and leg is not None:
+            event_details = dict(details or {})
+            order_id = str(
+                event_details.get("order_id")
+                or order.get("live_gtc_order_id")
+                or order.get("live_fak_order_id")
+                or ""
+            ) or None
+            self.store.record_live_order_intent(
+                intent_id=intent_id,
+                trade_id=int(state["trade_id"]),
+                market_key=str(state["market_key"]),
+                condition_id=(str(order.get("live_order_condition_id") or "") or None),
+                asset_id=str(order.get("live_order_asset_id") or leg.get("token_id") or ""),
+                side=str(side or order.get("live_order_side") or "BUY"),
+                order_type=str(order.get("live_order_type") or "UNKNOWN"),
+                requested_qty=float(order.get("live_order_requested") or requested or 0.0),
+                limit_price=(str(order.get("live_order_intent_price"))
+                             if order.get("live_order_intent_price") is not None else None),
+                state=intent_state,
+                event_type=status,
+                order_id=order_id,
+                details={**event_details, "filled_shares": filled,
+                         "requested_shares": requested},
+            )
         self.store.record_shadow_event({
             "trade_id": state["trade_id"], "event_at": datetime.now(timezone.utc).isoformat(),
             "phase": phase, "venue": None if leg is None else leg["venue"],
@@ -676,6 +743,42 @@ class ShadowEngine:
             self._schedule_live_risk_alert(
                 state, alert_status, phase=phase, side=side,
             )
+
+    @staticmethod
+    def _live_intent_state(
+        event_type: str, *, filled: float | None, requested: float | None,
+    ) -> str | None:
+        """Translate execution events into durable, order-scoped lifecycle states."""
+        direct = {
+            "LIVE_ORDER_INTENT": "INTENT_PERSISTED",
+            "LIVE_ORDER_SIGNED": "POSTING",
+            "LIVE_GTC_ACCEPTED": "ACKNOWLEDGED",
+            "LIVE_GTC_REJECTED": "REJECTED",
+            "LIVE_FAK_REJECTED": "REJECTED",
+            "LIVE_GTC_POST_PARTIAL_FILL": "PARTIALLY_FILLED",
+            "LIVE_SELL_BALANCE_RETRY": "REJECTED",
+            "LIVE_ORDER_UNKNOWN": "OUTCOME_UNKNOWN",
+            "LIVE_ORDER_PREPARATION_FAILED": "PREPARATION_FAILED",
+            "LIVE_FAK_NO_FILL": "ZERO_FILL_CONFIRMED",
+            "LIVE_FAK_ZERO_FILL_CONFIRMED": "ZERO_FILL_CONFIRMED",
+            "LIVE_GTC_NO_FILL": "ZERO_FILL_CONFIRMED",
+            "LIVE_GTC_FILLED": "FILLED",
+            "LIVE_GTC_PARTIAL_CANCELED": "PARTIALLY_FILLED_CANCELLED",
+            "LIVE_FAK_FILLED": "FILLED",
+            "LIVE_FAK_PARTIAL_FILL": "PARTIALLY_FILLED",
+            "LIVE_GTC_PENDING_AT_MARKET_END": "RECONCILIATION_PENDING",
+            "LIVE_GTC_RECONCILIATION_REARMED": "RECONCILIATION_PENDING",
+            "LIVE_GTC_RECONCILE_RETRY": "RECONCILIATION_PENDING",
+            "LIVE_FAK_RECONCILE_RETRY": "RECONCILIATION_PENDING",
+            "LIVE_ORDER_DETACHED_AT_MARKET_END": "RECONCILIATION_PENDING",
+        }
+        if event_type == "LIVE_FAK_RECONCILED":
+            amount = float(filled or 0.0)
+            target = float(requested or 0.0)
+            if amount <= 1e-9:
+                return "ZERO_FILL_CONFIRMED"
+            return "FILLED" if target > 0 and amount + 1e-9 >= target else "PARTIALLY_FILLED"
+        return direct.get(event_type)
 
     async def _attempt(self, state: dict[str, Any], leg: dict[str, Any], phase: str,
                        remaining: float, order: dict[str, Any], snapshot: PairSnapshot | None,
@@ -1100,6 +1203,44 @@ class ShadowEngine:
                             assert order_id is not None
                             response_details["order_id"] = order_id
                             response_details["rest_seconds"] = self.settings.live_buy_unfilled_ttl_seconds
+                            intent_id = str(order.get("live_order_intent_key") or "")
+                            if intent_id:
+                                # Persist the returned owner mapping before the
+                                # independent cancel deadline can run.
+                                self.store.record_live_order_intent(
+                                    intent_id=intent_id,
+                                    trade_id=int(state["trade_id"]),
+                                    market_key=str(state["market_key"]),
+                                    condition_id=str(market.condition_id),
+                                    asset_id=str(leg["token_id"]), side="BUY",
+                                    order_type="GTC", requested_qty=float(remaining),
+                                    limit_price=str(limit_price), state="ACKNOWLEDGED",
+                                    event_type="LIVE_GTC_ACCEPTED",
+                                    order_id=str(order_id), details=response_details,
+                                )
+                            post_fill = response_details.get("post_fill")
+                            if post_fill:
+                                self._event(
+                                    state, phase, leg, side="BUY",
+                                    status=("LIVE_GTC_FILLED" if post_fill["filled"] >= remaining
+                                            else "LIVE_GTC_POST_PARTIAL_FILL"),
+                                    requested=remaining, filled=post_fill["filled"],
+                                    notional=post_fill["notional"], fee=post_fill["fee"],
+                                    book=book, order=order,
+                                    details={**attempt_details, **response_details,
+                                             "fill_source": "POST_RESPONSE"},
+                                )
+                                if post_fill["filled"] >= remaining:
+                                    order["live_result_recorded"] = True
+                                    order["live_accepted"] = True
+                                    order["live_response_details"] = response_details
+                                    order["live_fill_epoch"] = post_fill["epoch"]
+                                    order["live_result"] = {
+                                        k: post_fill[k] for k in ("filled", "notional", "fee")
+                                    }
+                                    self.live_executor.forget_user_order_intent(intent_id)
+                                    self._persist()
+                                    return post_fill["filled"], post_fill["notional"], post_fill["fee"]
                             self._queue_live_entry_finalization(
                                 state, leg, order, market, book,
                                 snapshot_ids.get((leg["venue"], leg["outcome"])),
@@ -1115,6 +1256,9 @@ class ShadowEngine:
                             )
                             self._persist()
                             return None
+                        self.live_executor.forget_user_order_intent(
+                            str(order.get("live_order_intent_key") or ""),
+                        )
                         details = {**attempt_details, **response_details,
                                    "outcome_unknown": False,
                                    "live_order_timing": dict(timing_context)}
@@ -1162,15 +1306,16 @@ class ShadowEngine:
                         details["retry_policy"] = "retry after live interval and a fresh book update"
                     event_status = (
                         "LIVE_SELL_BALANCE_RETRY" if balance_allowance_rejected and side == "SELL"
+                        else "LIVE_FAK_REJECTED" if details.get("sdk_rejection_kind") != "fak_not_filled"
                         else "LIVE_FAK_NO_FILL"
                     )
                     self._event(state, phase, leg, side=side, status=event_status,
                                 requested=remaining, filled=0.0, notional=0.0, fee=0.0,
                                 book=book, order=order, details=details)
-                    if phase == "ENTRY" and attempt_number == 1:
+                    if phase == "ENTRY" and attempt_number == 1 and event_status == "LIVE_FAK_NO_FILL":
                         order["last_no_fill_ns"] = time.time_ns()
                         continue
-                    if phase == "EXIT" and not balance_allowance_rejected:
+                    if phase == "EXIT" and event_status == "LIVE_FAK_NO_FILL":
                         order["live_fak_no_fill_confirmed"] = True
                     order["live_result_recorded"] = True
                     order["live_result"] = {"filled": 0.0, "notional": 0.0, "fee": 0.0}
@@ -1226,7 +1371,8 @@ class ShadowEngine:
                     str(order.get("live_order_intent_key") or ""),
                 )
                 status = (
-                    "LIVE_ORDER_PREPARATION_FAILED" if not accepted else
+                    ("LIVE_FAK_REJECTED" if response_details.get("sdk_rejection_kind")
+                     else "LIVE_ORDER_PREPARATION_FAILED") if not accepted else
                     "LIVE_FAK_NO_FILL" if filled <= 1e-9 else
                     "LIVE_FAK_PARTIAL_FILL" if filled + 1e-9 < remaining else
                     "LIVE_FAK_FILLED"
@@ -1490,6 +1636,57 @@ class ShadowEngine:
         order_id = str(accepted_details["order_id"])
         trade_id = int(state["trade_id"])
 
+        # A new-format order may only be cancelled/reconciled through the
+        # durable intent that created it. Legacy rows have no journal record,
+        # so retain their existing recovery path and make that exception
+        # visible instead of treating it as a global trading halt.
+        intent_id = str(order.get("live_order_intent_key") or "")
+        if intent_id:
+            owner = self.store.live_order_owner(order_id)
+            expected = {
+                "intent_id": intent_id,
+                "trade_id": trade_id,
+                "market_key": str(state.get("market_key") or ""),
+                "condition_id": str(market.condition_id or ""),
+                "asset_id": str(leg.get("token_id") or ""),
+                "side": "BUY",
+                "order_type": "GTC",
+            }
+            actual = {} if owner is None else owner
+            mismatch = owner is None or bool(actual.get("ownership_conflict")) or any(
+                str(actual.get(key) or "").lower() != str(value or "").lower()
+                for key, value in expected.items()
+            )
+            if mismatch:
+                self.store.record_runtime_event(
+                    run_id=self.run_id or "live-entry-worker",
+                    event_type="live_order_ownership_check_failed",
+                    market_key=str(state.get("market_key")), venue="polymarket",
+                    details={"trade_id": trade_id, "order_id": order_id,
+                             "intent_id": intent_id, "expected": expected,
+                             "owner": actual or None,
+                             "order_cancel_skipped": True},
+                )
+                raise RuntimeError(
+                    "refusing to cancel a GTC order whose persisted owner does not match its trade intent"
+                )
+            self.store.record_runtime_event(
+                run_id=self.run_id or "live-entry-worker",
+                event_type="live_order_ownership_verified",
+                market_key=str(state.get("market_key")), venue="polymarket",
+                details={"trade_id": trade_id, "order_id": order_id,
+                         "intent_id": intent_id, "cancel_scope": "this persisted order only"},
+            )
+        else:
+            self.store.record_runtime_event(
+                run_id=self.run_id or "live-entry-worker",
+                event_type="live_order_ownership_legacy_unverified",
+                market_key=str(state.get("market_key")), venue="polymarket",
+                details={"trade_id": trade_id, "order_id": order_id,
+                         "reason": "persisted trade predates the order-intent journal",
+                         "legacy_recovery_path_retained": True},
+            )
+
         def record_progress(step: str, outcome: str, details: dict[str, Any]) -> None:
             order["live_gtc_last_progress_epoch"] = time.time()
             if step == "user_ws_wait" and outcome == "completed":
@@ -1511,6 +1708,7 @@ class ShadowEngine:
                 requested_qty=float(order["requested"]),
                 wait_seconds=wait_seconds,
                 post_order_status=str(accepted_details.get("order_status") or ""),
+                post_fill=accepted_details.get("post_fill"),
                 progress_callback=record_progress,
             )
             await self.live_executor.forget_gtc_cancel(order_id)
@@ -1553,7 +1751,9 @@ class ShadowEngine:
             order["live_result_recorded"] = True
             order["live_result"] = {"filled": filled, "notional": notional, "fee": fee}
             order["live_accepted"] = True
-            order["live_fill_epoch"] = time.time() if filled > 1e-9 else None
+            order["live_fill_epoch"] = (
+                float(fill.filled_at_epoch or time.time()) if filled > 1e-9 else None
+            )
             order["live_response_details"] = {**accepted_details, **reconciliation}
             order["live_unknown"] = False
             state["live_order_unknown"] = False
@@ -2607,6 +2807,21 @@ class ShadowEngine:
             order["live_gtc_accepted_details"] = accepted
             order["live_gtc_attempt_details"] = dict(order.get("live_order_intent_details") or {})
             order["live_gtc_timing_context"] = dict(order.get("live_order_timing_context") or {})
+            if intent_key:
+                self.store.record_live_order_intent(
+                    intent_id=intent_key,
+                    trade_id=trade_id,
+                    market_key=str(state["market_key"]),
+                    condition_id=str(market.condition_id),
+                    asset_id=str(leg["token_id"]), side="BUY",
+                    order_type="GTC",
+                    requested_qty=float(order.get("live_order_requested") or order.get("requested", 0.0)),
+                    limit_price=(str(order.get("live_order_intent_price"))
+                                 if order.get("live_order_intent_price") is not None else None),
+                    state="RECONCILIATION_PENDING",
+                    event_type="LIVE_GTC_ORDER_ID_RECOVERED",
+                    order_id=str(order_id), details={**accepted, **lookup},
+                )
             self._persist_state(state)
             self.store.record_runtime_event(
                 run_id=self.run_id or "live-order-reconciler",
@@ -2794,7 +3009,10 @@ class ShadowEngine:
                 leg["entry_filled"] = filled
                 leg["entry_cost"] = notional
                 leg["entry_fee"] = fee
-                fill_epoch = float(order.get("live_unknown_epoch") or order.get("live_submit_epoch") or now) if filled > 1e-9 else None
+                fill_epoch = (
+                    float(fill.filled_at_epoch or order.get("live_submit_epoch") or now)
+                    if filled > 1e-9 else None
+                )
                 leg["entry_fill_epoch"] = fill_epoch
                 order["live_fill_epoch"] = fill_epoch
                 leg["exit_remaining"] = filled
@@ -2955,6 +3173,31 @@ class ShadowEngine:
                         elif self._start_live_fak_reconciliation(state, leg, sell_order, market):
                             queued += 1
                     order_id = str(order.get("live_gtc_order_id") or "")
+                    if (order_id and not order.get("live_result_recorded")
+                            and not order.get("live_gtc_pending")
+                            and (state.get("live_order_quarantined")
+                                 or order.get("live_gtc_accepted_epoch")
+                                 or order.get("live_gtc_accepted_details"))):
+                        # A quarantined accepted order is still an unresolved fill risk.
+                        # Re-arm REST/User-WS reconciliation after restart; never treat it as zero.
+                        order["live_gtc_pending"] = True
+                        order["live_gtc_initial_wait_completed"] = True
+                        order["live_gtc_next_poll_epoch"] = now
+                        order["live_gtc_worker_started_epoch"] = None
+                        state.pop("live_order_quarantined", None)
+                        state["status"] = "UNRESOLVED_LIVE_ORDER"
+                        state["live_order_unknown"] = True
+                        state["live_order_unknown_phase"] = "ENTRY"
+                        state["closed_at"] = None
+                        self._event(
+                            state, "ENTRY", leg, side="BUY",
+                            status="LIVE_GTC_RECONCILIATION_REARMED",
+                            requested=float(order.get("requested", 0.0)), order=order,
+                            details={"order_id": order_id,
+                                     "reason": "persisted accepted order has no final fill result",
+                                     "reconciliation_rearmed_after_restart_or_quarantine": True},
+                        )
+                        self._persist_state(state)
                     if order.get("live_gtc_discovery_pending"):
                         discovery_due = float(order.get("live_gtc_discovery_next_epoch") or 0.0)
                         if discovery_due <= now:
@@ -2965,6 +3208,59 @@ class ShadowEngine:
                                 queued += 1
                     if not order.get("live_gtc_pending") or not order_id:
                         continue
+                    intent_key = str(order.get("live_order_intent_key") or "")
+                    if intent_key:
+                        owner = self.store.live_order_owner(order_id)
+                        if owner is None:
+                            # Migrate a pre-journal accepted order from its
+                            # persisted trade payload before arming any cancel.
+                            self.store.record_live_order_intent(
+                                intent_id=intent_key,
+                                trade_id=trade_id,
+                                market_key=str(state["market_key"]),
+                                condition_id=(str(order.get("live_order_condition_id")
+                                                  or (None if market is None else market.condition_id)
+                                                  or "") or None),
+                                asset_id=str(order.get("live_order_asset_id") or leg["token_id"]),
+                                side=str(order.get("live_order_side") or "BUY"),
+                                order_type=str(order.get("live_order_type") or "GTC"),
+                                requested_qty=float(order.get("live_order_requested")
+                                                    or order.get("requested", 0.0)),
+                                limit_price=(str(order.get("live_order_intent_price"))
+                                             if order.get("live_order_intent_price") is not None else None),
+                                state="RECONCILIATION_PENDING",
+                                event_type="LIVE_GTC_INTENT_RESTORED_FROM_TRADE",
+                                order_id=order_id,
+                                details={"recovered_from_persisted_trade": True},
+                            )
+                            owner = self.store.live_order_owner(order_id)
+                        expected = {
+                            "intent_id": intent_key,
+                            "trade_id": trade_id,
+                            "market_key": str(state.get("market_key") or ""),
+                            "condition_id": str(order.get("live_order_condition_id")
+                                                 or (None if market is None else market.condition_id)
+                                                 or ""),
+                            "asset_id": str(order.get("live_order_asset_id") or leg["token_id"]),
+                            "side": "BUY",
+                            "order_type": "GTC",
+                        }
+                        actual = {} if owner is None else owner
+                        mismatch = owner is None or bool(actual.get("ownership_conflict")) or any(
+                            str(actual.get(key) or "").lower() != str(value or "").lower()
+                            for key, value in expected.items()
+                        )
+                        if mismatch:
+                            self.store.record_runtime_event(
+                                run_id=self.run_id or "live-entry-watchdog",
+                                event_type="live_order_ownership_check_failed",
+                                market_key=str(state.get("market_key")), venue="polymarket",
+                                details={"trade_id": trade_id, "order_id": order_id,
+                                         "intent_id": intent_key, "expected": expected,
+                                         "owner": actual or None,
+                                         "order_cancel_worker_not_armed": True},
+                            )
+                            continue
                     configured_wait = float(order.get("live_gtc_wait_seconds")
                                             or self.settings.live_buy_unfilled_ttl_seconds)
                     accepted_epoch = float(order.get("live_gtc_accepted_epoch") or 0.0)
@@ -3032,7 +3328,9 @@ class ShadowEngine:
         for leg in state["legs"]:
             if not leg["entry_attempted"]:
                 order = leg.get("entry_order")
-                if order is not None and not order.get("wait_for_update", False):
+                if (order is not None and not order.get("wait_for_update", False)
+                        and not (self.live_executor is not None
+                                 and order.get("live_gtc_pending"))):
                     due.append(float(order["arrival"]))
             for phase, remaining_key in (("unwind", "unwind_remaining"),
                                          ("exit", "exit_remaining")):

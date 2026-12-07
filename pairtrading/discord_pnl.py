@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Awaitable, Callable
@@ -12,6 +13,8 @@ from .storage import Store
 
 class DiscordPnLNotifier:
     """Periodically post realized PnL and live collateral to a Discord webhook."""
+
+    _ALERT_DEDUPE_CACHE_LIMIT = 512
 
     def __init__(
         self,
@@ -32,7 +35,7 @@ class DiscordPnLNotifier:
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0))
         self.baseline = self._stats()
         self._alert_tasks: set[asyncio.Task[None]] = set()
-        self._sent_alert_keys: set[str] = set()
+        self._sent_alert_keys: OrderedDict[str, None] = OrderedDict()
 
     async def run(self) -> None:
         while True:
@@ -54,9 +57,12 @@ class DiscordPnLNotifier:
         """Send a non-blocking, deduplicated alert and ping only the configured user."""
         dedupe_key = str(alert.get("dedupe_key") or "").strip()
         if dedupe_key and dedupe_key in self._sent_alert_keys:
+            self._sent_alert_keys.move_to_end(dedupe_key)
             return
         if dedupe_key:
-            self._sent_alert_keys.add(dedupe_key)
+            self._sent_alert_keys[dedupe_key] = None
+            while len(self._sent_alert_keys) > self._ALERT_DEDUPE_CACHE_LIMIT:
+                self._sent_alert_keys.popitem(last=False)
         task = asyncio.create_task(self._post_alert(alert), name="discord-live-risk-alert")
         self._alert_tasks.add(task)
         task.add_done_callback(self._alert_tasks.discard)

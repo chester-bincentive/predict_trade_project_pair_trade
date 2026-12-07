@@ -11,7 +11,7 @@ import random
 import re
 import secrets
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from urllib.parse import urlencode
@@ -28,7 +28,12 @@ BINANCE_WS_URL = "wss://api.binance.com/sapi/wss"
 POLYMARKET_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 _SLUG_RE = re.compile(r"btc-updown-5m-(\d+)")
 _LOGGER = logging.getLogger(__name__)
-BOOK_HISTORY_SECONDS = 20.0
+# Arrival-time replay only needs a short cushion around the configured order
+# delay. Retain ten seconds to absorb scheduler stalls without keeping a long
+# tail of repeated book snapshots in memory.
+BOOK_HISTORY_SECONDS = 10.0
+MARKET_READY_CACHE_LIMIT = 32
+RESOLVED_MARKET_CACHE_LIMIT = 128
 
 
 class FeedError(RuntimeError):
@@ -395,6 +400,41 @@ class BinancePredictFeed:
         resolved = await asyncio.gather(*(resolve(row) for row in selected))
         return tuple(sorted((market for market in resolved if market is not None), key=lambda market: market.start_at))
 
+    async def resolved_winner(self, market: Market) -> str | None:
+        """Return only a terminal binary outcome from Gamma; ambiguous prices stay pending."""
+        response = await self.client.get(
+            f"{GAMMA_URL}/markets", params={"slug": market.key},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, list):
+            return None
+        for row in payload:
+            if not isinstance(row, Mapping) or str(row.get("slug", "")) != market.key:
+                continue
+            condition = str(_value(row, "conditionId", "condition_id", default="") or "")
+            if market.condition_id and condition and condition.lower() != market.condition_id.lower():
+                continue
+            resolved = row.get("resolved") is True or str(row.get("resolved", "")).lower() == "true"
+            closed = row.get("closed") is True or str(row.get("closed", "")).lower() == "true"
+            if not (resolved or closed):
+                return None
+            try:
+                tokens = _json_array(row.get("clobTokenIds"))
+                prices = _json_array(row.get("outcomePrices"))
+                if len(tokens) != 2 or len(prices) != 2:
+                    return None
+                numeric_prices = [float(value) for value in prices]
+            except (FeedError, TypeError, ValueError, OverflowError):
+                return None
+            winners = [index for index, price in enumerate(numeric_prices) if price >= 0.999]
+            losers = [index for index, price in enumerate(numeric_prices) if price <= 0.001]
+            if len(winners) != 1 or len(losers) != 1 or winners[0] == losers[0]:
+                return None
+            winner = str(tokens[winners[0]])
+            return winner if winner in {market.up_token, market.down_token} else None
+        return None
+
     def websocket_url(self, market_ids: Sequence[str]) -> str:
         if not self.api_key or not self.api_secret:
             raise FeedError("Set BINANCE_API_KEY and BINANCE_API_SECRET for Binance Predict WebSocket")
@@ -445,8 +485,11 @@ class PairMarketFeed:
         self._stream_tasks: tuple[asyncio.Task[None], ...] = ()
         self._active_pair: tuple[Market, Market, float] | None = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
-        self._market_ready_keys: set[str] = set()
+        self._market_ready_keys: OrderedDict[str, None] = OrderedDict()
         self._resolution_watchers: dict[str, asyncio.Task[None]] = {}
+        self._resolution_rest_watchers: dict[str, asyncio.Task[None]] = {}
+        self._resolved_market_keys: OrderedDict[str, None] = OrderedDict()
+        self._resolution_publish_inflight: set[str] = set()
 
     def _record_subscription(self, venue: str, market: Market,
                              details: dict[str, Any]) -> None:
@@ -460,7 +503,9 @@ class PairMarketFeed:
 
     async def close(self) -> None:
         self._closed = True
-        tasks = (*self._stream_tasks, *tuple(self._background_tasks), *tuple(self._resolution_watchers.values()))
+        tasks = (*self._stream_tasks, *tuple(self._background_tasks),
+                 *tuple(self._resolution_watchers.values()),
+                 *tuple(self._resolution_rest_watchers.values()))
         for task in tasks:
             task.cancel()
         if tasks:
@@ -468,6 +513,7 @@ class PairMarketFeed:
         self._stream_tasks = ()
         self._background_tasks.clear()
         self._resolution_watchers.clear()
+        self._resolution_rest_watchers.clear()
         if self._market_refresh_task is not None:
             self._market_refresh_task.cancel()
             await asyncio.gather(self._market_refresh_task, return_exceptions=True)
@@ -644,7 +690,10 @@ class PairMarketFeed:
     def _start_market_background_tasks(self, market: Market) -> None:
         watch_key = self._market_watch_key(market)
         if self.market_ready_callback is not None and watch_key not in self._market_ready_keys:
-            self._market_ready_keys.add(watch_key)
+            self._market_ready_keys[watch_key] = None
+            self._market_ready_keys.move_to_end(watch_key)
+            while len(self._market_ready_keys) > MARKET_READY_CACHE_LIMIT:
+                self._market_ready_keys.popitem(last=False)
             task = asyncio.create_task(
                 self.market_ready_callback(market), name=f"polymarket-prepare-{market.key}"
             )
@@ -653,11 +702,11 @@ class PairMarketFeed:
             def on_prepare_done(done: asyncio.Task[Any], key: str = watch_key) -> None:
                 self._background_tasks.discard(done)
                 if done.cancelled():
-                    self._market_ready_keys.discard(key)
+                    self._market_ready_keys.pop(key, None)
                     return
                 error = done.exception()
                 if error is not None:
-                    self._market_ready_keys.discard(key)
+                    self._market_ready_keys.pop(key, None)
                     _LOGGER.warning("Polymarket live-market preparation failed (%s)", type(error).__name__)
 
             task.add_done_callback(on_prepare_done)
@@ -667,22 +716,87 @@ class PairMarketFeed:
         if self.resolution_callback is None or not market.up_token or not market.down_token:
             return
         key = self._market_watch_key(market)
-        task = self._resolution_watchers.get(key)
-        if task is not None and not task.done():
+        if key in self._resolved_market_keys:
             return
-        task = asyncio.create_task(
+        ws_task = self._resolution_watchers.get(key)
+        rest_task = self._resolution_rest_watchers.get(key)
+        if ((ws_task is not None and not ws_task.done())
+                or (rest_task is not None and not rest_task.done())):
+            return
+        ws_task = asyncio.create_task(
             self._run_resolution_watcher(market), name=f"polymarket-resolution-{market.key}"
         )
-        self._resolution_watchers[key] = task
+        self._resolution_watchers[key] = ws_task
+        rest_task = asyncio.create_task(
+            self._run_resolution_rest_watcher(market),
+            name=f"polymarket-resolution-rest-{market.key}",
+        )
+        self._resolution_rest_watchers[key] = rest_task
 
-        def on_resolution_done(done: asyncio.Task[None], watch_key: str = key) -> None:
-            if self._resolution_watchers.get(watch_key) is done:
-                self._resolution_watchers.pop(watch_key, None)
+        def on_resolution_done(done: asyncio.Task[None], watch_key: str = key,
+                               watchers: dict[str, asyncio.Task[None]] | None = None) -> None:
+            if watchers is not None and watchers.get(watch_key) is done:
+                watchers.pop(watch_key, None)
             if not done.cancelled() and done.exception() is not None:
                 _LOGGER.warning("Polymarket resolution watcher stopped (%s)",
                                 type(done.exception()).__name__)
 
-        task.add_done_callback(on_resolution_done)
+        ws_task.add_done_callback(
+            lambda done: on_resolution_done(done, watchers=self._resolution_watchers),
+        )
+        rest_task.add_done_callback(
+            lambda done: on_resolution_done(done, watchers=self._resolution_rest_watchers),
+        )
+
+    async def _publish_market_resolution(self, market: Market, winner: str) -> None:
+        key = self._market_watch_key(market)
+        if (self.resolution_callback is None or key in self._resolved_market_keys
+                or key in self._resolution_publish_inflight):
+            return
+        self._resolution_publish_inflight.add(key)
+        try:
+            await self.resolution_callback(market, winner, utc_now())
+            self._resolved_market_keys[key] = None
+            self._resolved_market_keys.move_to_end(key)
+            while len(self._resolved_market_keys) > RESOLVED_MARKET_CACHE_LIMIT:
+                self._resolved_market_keys.popitem(last=False)
+            for watchers in (self._resolution_watchers, self._resolution_rest_watchers):
+                task = watchers.get(key)
+                if task is not None and task is not asyncio.current_task() and not task.done():
+                    task.cancel()
+        finally:
+            self._resolution_publish_inflight.discard(key)
+
+    async def _run_resolution_rest_watcher(self, market: Market) -> None:
+        grace_seconds = max(0.0, float(getattr(self.settings, "resolution_grace_seconds", 900.0)))
+        wait_until = market.end_at.timestamp() + grace_seconds
+        delay = max(0.0, wait_until - time.time())
+        if delay:
+            await asyncio.sleep(delay)
+        retry_seconds = 60.0
+        last_error_key: str | None = None
+        last_error_at = 0.0
+        while not self._closed:
+            key = self._market_watch_key(market)
+            if key in self._resolved_market_keys:
+                return
+            try:
+                winner = await self.poly.resolved_winner(market)
+                if winner is not None:
+                    await self._publish_market_resolution(market, winner)
+                    return
+                last_error_key = None
+                retry_seconds = 300.0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error_key = type(exc).__name__
+                if error_key != last_error_key or time.monotonic() - last_error_at >= 300.0:
+                    _LOGGER.warning("Polymarket Gamma resolution lookup failed (%s); retrying", error_key)
+                    last_error_key = error_key
+                    last_error_at = time.monotonic()
+                retry_seconds = min(300.0, max(60.0, retry_seconds * 2.0))
+            await asyncio.sleep(retry_seconds)
 
     async def _run_resolution_watcher(self, market: Market) -> None:
         grace_seconds = float(getattr(self.settings, "resolution_grace_seconds", 900.0))
@@ -695,7 +809,7 @@ class PairMarketFeed:
             try:
                 async with websockets.connect(
                     POLYMARKET_WS_URL, ping_interval=None, open_timeout=10, close_timeout=3,
-                    max_queue=4096,
+                    max_queue=64,
                 ) as ws:
                     await ws.send(json.dumps({
                         "type": "market", "assets_ids": [market.up_token, market.down_token],
@@ -724,7 +838,7 @@ class PairMarketFeed:
                             if winner not in {market.up_token, market.down_token}:
                                 continue
                             assert self.resolution_callback is not None
-                            await self.resolution_callback(market, winner, utc_now())
+                            await self._publish_market_resolution(market, winner)
                             return
                     if time.time() > deadline:
                         return

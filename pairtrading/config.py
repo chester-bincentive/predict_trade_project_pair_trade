@@ -43,7 +43,7 @@ class Settings:
     resolution_grace_seconds: float = 900.0
     discord_webhook_url: str = ""
     discord_mention_user_id: str = "1560213041126187019"
-    discord_pnl_interval_seconds: int = 900
+    discord_pnl_interval_seconds: int = 1800
     db_path: Path = Path("data/pair_trading.sqlite3")
 
     @classmethod
@@ -101,7 +101,7 @@ class Settings:
                 or "1560213041126187019"
             ),
             discord_pnl_interval_seconds=_int_env(
-                "PAIR_DISCORD_PNL_INTERVAL_SECONDS", 900, minimum=60
+                "PAIR_DISCORD_PNL_INTERVAL_SECONDS", 1800, minimum=60
             ),
             db_path=Path(os.getenv("PAIR_DB_PATH", str(default_db))),
         )

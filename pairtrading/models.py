@@ -86,6 +86,7 @@ class Fill:
     fee: float
     vwap: float
     levels: tuple[dict[str, Any], ...]
+    filled_at_epoch: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

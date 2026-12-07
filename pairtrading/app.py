@@ -5,6 +5,7 @@ import asyncio
 import csv
 from collections import defaultdict
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -229,7 +230,52 @@ async def _run_live_order_reconciliation_watchdog(
         await asyncio.sleep(min(0.25, max(0.05, settings.live_retry_interval_seconds / 4.0)))
 
 
-async def _run_event_loop_lag_monitor(store: Store, run_id: str) -> None:
+class _EventLoopHeartbeatWatchdog:
+    """Observe event-loop progress from another thread so a blocked loop is still visible."""
+
+    def __init__(self, *, stale_after_seconds: float = 2.0) -> None:
+        self._stale_after_seconds = float(stale_after_seconds)
+        self._last_beat = time.monotonic()
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(
+            target=self._watch, name="live-event-loop-heartbeat-watchdog", daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def beat(self) -> None:
+        self._last_beat = time.monotonic()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def _watch(self) -> None:
+        stalled = False
+        last_report = 0.0
+        while not self._stop_event.wait(0.5):
+            now = time.monotonic()
+            lag = now - self._last_beat
+            if lag >= self._stale_after_seconds:
+                if not stalled or now - last_report >= 60.0:
+                    print(
+                        f"CRITICAL EVENT LOOP STALLED lag_seconds={lag:.1f}; "
+                        "live order and WebSocket tasks may be delayed",
+                        flush=True,
+                    )
+                    last_report = now
+                stalled = True
+            elif stalled:
+                print(f"EVENT LOOP RECOVERED lag_seconds={lag:.1f}", flush=True)
+                stalled = False
+
+
+async def _run_event_loop_lag_monitor(
+    store: Store, run_id: str,
+    heartbeat_watchdog: _EventLoopHeartbeatWatchdog | None = None,
+) -> None:
     """Persist long event-loop stalls that can delay live reconciliation work."""
     loop = asyncio.get_running_loop()
     interval = 0.25
@@ -238,6 +284,8 @@ async def _run_event_loop_lag_monitor(store: Store, run_id: str) -> None:
     while True:
         await asyncio.sleep(max(0.0, expected - loop.time()))
         observed = loop.time()
+        if heartbeat_watchdog is not None:
+            heartbeat_watchdog.beat()
         lag_ms = max(0.0, observed - expected) * 1000.0
         if lag_ms >= threshold * 1000.0:
             details = {"lag_ms": round(lag_ms, 3),
@@ -255,9 +303,73 @@ async def _run_event_loop_lag_monitor(store: Store, run_id: str) -> None:
         expected = observed + interval
 
 
+def _rust_runtime_binary() -> Path:
+    configured = __import__("os").environ.get("PAIR_RUST_ORDER_GATEWAY_BIN", "").strip()
+    if configured:
+        path = Path(configured).expanduser()
+        return path if path.is_absolute() else Path(__file__).resolve().parents[1] / path
+    root = Path(__file__).resolve().parents[1]
+    executable = "pair_order_gateway.exe" if __import__("sys").platform == "win32" else "pair_order_gateway"
+    release = root / "rust_order_gateway" / "target" / "release" / executable
+    debug = root / "rust_order_gateway" / "target" / "debug" / executable
+    return release if release.is_file() else debug
+
+
+async def _run_rust_live_runtime(duration: float) -> None:
+    """Launch the Rust-owned live runtime; this Python process only bootstraps it."""
+    import os
+
+    order_engine = os.environ.get("PAIR_LIVE_ORDER_ENGINE", "rust").strip().casefold()
+    if order_engine != "rust":
+        raise ValueError("live execution requires PAIR_LIVE_ORDER_ENGINE=rust")
+    binary = _rust_runtime_binary()
+    if not binary.is_file():
+        raise FileNotFoundError(
+            f"Rust runtime binary is missing at {binary}; build rust_order_gateway first"
+        )
+    child_env = dict(os.environ)
+    if not child_env.get("POLYMARKET_PRIVATE_KEY", "").strip():
+        try:
+            from .live_execution import fetch_private_key
+            child_env["POLYMARKET_PRIVATE_KEY"] = fetch_private_key()
+        except Exception as exc:
+            raise RuntimeError(
+                "Rust live runtime needs POLYMARKET_PRIVATE_KEY or a working credstore lookup"
+            ) from exc
+    if duration > 0:
+        child_env["PAIR_RUNTIME_DURATION_SECONDS"] = str(duration)
+    else:
+        child_env.pop("PAIR_RUNTIME_DURATION_SECONDS", None)
+    child_env["PAIR_TRADING_MODE"] = "live"
+    child_env["PAIR_RUST_RUNTIME_OWNER"] = "1"
+    print(
+        "RUST LIVE RUNTIME | Rust owns WebSocket feeds, calibration, orders, "
+        "position state, reconciliation and exits; Python is the persistent strategy worker.",
+        flush=True,
+    )
+    process = await asyncio.create_subprocess_exec(
+        str(binary), "runtime", env=child_env,
+    )
+    try:
+        return_code = await process.wait()
+    except asyncio.CancelledError:
+        process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            process.kill()
+            await process.wait()
+        raise
+    if return_code != 0:
+        raise RuntimeError(f"Rust live runtime exited with status {return_code}")
+
+
 async def _live(settings: Settings, duration: float, execution_mode: str = "paper") -> None:
     if execution_mode not in {"paper", "live"}:
         raise ValueError("execution mode must be paper or live")
+    if execution_mode == "live":
+        await _run_rust_live_runtime(duration)
+        return
     db_path = settings.live_db_path if execution_mode == "live" else settings.db_path
     store = Store(db_path)
     if execution_mode == "live":
@@ -313,7 +425,10 @@ async def _live(settings: Settings, duration: float, execution_mode: str = "pape
             market_key=market_key, venue=venue, details=details,
         )
 
-    live_executor = PolymarketLiveExecutor(settings.taker_fee_coefficient) if execution_mode == "live" else None
+    live_executor = (
+        PolymarketLiveExecutor(settings.taker_fee_coefficient, store=store)
+        if execution_mode == "live" else None
+    )
     engine = ShadowEngine(store, settings, run_id=run_id, live_executor=live_executor)
 
     async def prepare_live_market(market: Market) -> None:
@@ -373,6 +488,7 @@ async def _live(settings: Settings, duration: float, execution_mode: str = "pape
     exit_watchdog_task: asyncio.Task[None] | None = None
     order_watchdog_task: asyncio.Task[None] | None = None
     event_loop_monitor_task: asyncio.Task[None] | None = None
+    event_loop_heartbeat_watchdog: _EventLoopHeartbeatWatchdog | None = None
     status_logger = _LiveStatusLogger()
     feed_error_logger = _FeedErrorLogger()
     if execution_mode == "live":
@@ -448,8 +564,10 @@ async def _live(settings: Settings, duration: float, execution_mode: str = "pape
                 _run_live_order_reconciliation_watchdog(engine, settings),
                 name="live-order-reconciliation-watchdog",
             )
+            event_loop_heartbeat_watchdog = _EventLoopHeartbeatWatchdog()
+            event_loop_heartbeat_watchdog.start()
             event_loop_monitor_task = asyncio.create_task(
-                _run_event_loop_lag_monitor(store, run_id),
+                _run_event_loop_lag_monitor(store, run_id, event_loop_heartbeat_watchdog),
                 name="live-event-loop-lag-monitor",
             )
         if settings.discord_webhook_url:
@@ -504,7 +622,12 @@ async def _live(settings: Settings, duration: float, execution_mode: str = "pape
                     if arrival_snapshot is not None:
                         status = await engine.process_async(arrival_snapshot, evaluate_signals=False)
                         status_logger.log(arrival_snapshot, status)
-                        continue
+                        next_due = engine.next_wakeup_epoch()
+                        # A timer that did not advance must never trap the main loop
+                        # replaying the same historical book without yielding to WS.
+                        if (next_due is None or next_due > time.time()
+                                or abs(next_due - due) > 1e-6):
+                            continue
                 until_due = 1.0 if due is None or due <= wall_now else due - wall_now
                 timeout = min(1.0, until_due)
                 if remaining is not None:
@@ -526,12 +649,19 @@ async def _live(settings: Settings, duration: float, execution_mode: str = "pape
                 # due arrival against its exact as-of memory-book snapshot first.
                 due = engine.next_wakeup_epoch()
                 while due is not None and due <= snapshot.captured_at.timestamp():
+                    processed_due = due
                     arrival_snapshot = feed.snapshot_at(due)
                     if arrival_snapshot is None:
                         break
                     status = await engine.process_async(arrival_snapshot, evaluate_signals=False)
                     status_logger.log(arrival_snapshot, status)
-                    due = engine.next_wakeup_epoch()
+                    next_due = engine.next_wakeup_epoch()
+                    if (next_due is not None and next_due <= snapshot.captured_at.timestamp()
+                            and abs(next_due - processed_due) <= 1e-6):
+                        # State did not consume this deadline; process fresh market
+                        # data and let the event loop schedule workers between passes.
+                        break
+                    due = next_due
                 status = await engine.process_async(snapshot)
                 status_logger.log(snapshot, status)
                 engine.calibration.close_completed(snapshot.captured_at)
@@ -543,6 +673,8 @@ async def _live(settings: Settings, duration: float, execution_mode: str = "pape
             if event_loop_monitor_task is not None:
                 event_loop_monitor_task.cancel()
                 await asyncio.gather(event_loop_monitor_task, return_exceptions=True)
+            if event_loop_heartbeat_watchdog is not None:
+                event_loop_heartbeat_watchdog.stop()
             if order_watchdog_task is not None:
                 order_watchdog_task.cancel()
                 await asyncio.gather(order_watchdog_task, return_exceptions=True)

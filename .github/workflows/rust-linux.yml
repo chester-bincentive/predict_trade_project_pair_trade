@@ -1,0 +1,36 @@
+name: Build Rust gateway for EC2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rust_order_gateway/**"
+      - ".github/workflows/rust-linux.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust_order_gateway -> target
+      - name: Build release binary
+        run: cargo build --locked --release --manifest-path rust_order_gateway/Cargo.toml
+      - name: Package binary
+        run: |
+          mkdir -p dist
+          cp rust_order_gateway/target/release/pair_order_gateway dist/pair_order_gateway
+          chmod 755 dist/pair_order_gateway
+          tar -C dist -czf pair_order_gateway-linux-x86_64.tar.gz pair_order_gateway
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pair_order_gateway-linux-x86_64
+          path: pair_order_gateway-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 30

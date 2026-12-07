@@ -5,7 +5,9 @@ import concurrent.futures
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Awaitable, Callable
+
+from .rust_order_gateway import RustOrderGateway
 
 
 def _field(value: Any, *names: str, default: Any = None) -> Any:
@@ -47,11 +49,17 @@ class LiveGtcCancelWorker:
     _MAX_ATTEMPTS = 3
 
     def __init__(self, *, private_key: str, wallet: str | None,
-                 relayer_key: str, relayer_address: str) -> None:
+                 relayer_key: str, relayer_address: str,
+                 order_engine: str = "python", wallet_type: str = "unknown",
+                 cancel_callback: Callable[[str], Awaitable[dict[str, Any]]] | None = None) -> None:
         self._private_key = private_key
         self._wallet = wallet
         self._relayer_key = relayer_key
         self._relayer_address = relayer_address
+        self._order_engine = str(order_engine).casefold()
+        self._call_timeout_seconds = 5.5 if self._order_engine == "rust" else self._CALL_TIMEOUT_SECONDS
+        self._wallet_type = str(wallet_type)
+        self._cancel_callback = cancel_callback
         self._startup: concurrent.futures.Future[None] = concurrent.futures.Future()
         self._thread = threading.Thread(
             target=self._thread_main,
@@ -61,6 +69,7 @@ class LiveGtcCancelWorker:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._context: Any | None = None
         self._client: Any | None = None
+        self._rust_gateway: RustOrderGateway | None = None
         self._jobs: dict[str, _CancelJob] = {}
         self._started = False
 
@@ -133,6 +142,13 @@ class LiveGtcCancelWorker:
         loop.close()
 
     async def _connect(self) -> None:
+        if self._order_engine == "rust":
+            if self._cancel_callback is None:
+                raise RuntimeError("Rust cancel worker must use the executor's shared CLOB gateway")
+            self._private_key = ""
+            self._relayer_key = ""
+            return
+
         from polymarket import AsyncSecureClient, RelayerApiKey
 
         self._context = await AsyncSecureClient.create(
@@ -221,12 +237,20 @@ class LiveGtcCancelWorker:
         last_outcome = "error"
         for attempt in range(1, self._MAX_ATTEMPTS + 1):
             try:
-                assert self._client is not None
+                if self._cancel_callback is None and self._rust_gateway is None:
+                    assert self._client is not None
                 job.request_in_flight = True
                 try:
-                    call_task = asyncio.ensure_future(self._client.cancel_order(order_id=job.order_id))
+                    cancel_call = (
+                        self._cancel_callback(job.order_id)
+                        if self._cancel_callback is not None
+                        else self._rust_gateway.cancel_order(job.order_id)
+                        if self._rust_gateway is not None
+                        else self._client.cancel_order(order_id=job.order_id)
+                    )
+                    call_task = asyncio.ensure_future(cancel_call)
                     try:
-                        done, _ = await asyncio.wait({call_task}, timeout=self._CALL_TIMEOUT_SECONDS)
+                        done, _ = await asyncio.wait({call_task}, timeout=self._call_timeout_seconds)
                     except asyncio.CancelledError:
                         call_task.cancel()
                         call_task.add_done_callback(self._consume_late_result)
@@ -235,7 +259,7 @@ class LiveGtcCancelWorker:
                         call_task.cancel()
                         call_task.add_done_callback(self._consume_late_result)
                         raise asyncio.TimeoutError(
-                            f"cancel_order exceeded {self._CALL_TIMEOUT_SECONDS:.1f}s"
+                            f"cancel_order exceeded {self._call_timeout_seconds:.1f}s"
                         )
                     response = call_task.result()
                 finally:
@@ -348,4 +372,7 @@ class LiveGtcCancelWorker:
         if self._context is not None:
             context, self._context = self._context, None
             await context.__aexit__(None, None, None)
+        if self._rust_gateway is not None:
+            gateway, self._rust_gateway = self._rust_gateway, None
+            await gateway.close()
         self._client = None

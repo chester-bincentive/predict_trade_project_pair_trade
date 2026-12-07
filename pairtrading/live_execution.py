@@ -18,6 +18,12 @@ from typing import Any, Callable
 from .credstore_bridge import fetch_private_key
 from .live_cancel_worker import LiveGtcCancelWorker
 from .models import Fill, Market
+from .storage import Store
+from .rust_order_gateway import (
+    PreparedRustOrder,
+    RustOrderGateway,
+    RustOrderGatewayError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -82,13 +88,33 @@ def _safe_diagnostic_text(value: Any, *, limit: int = 500) -> str:
 
 def _request_rejection_diagnostics(exc: Exception) -> dict[str, Any]:
     fields: dict[str, Any] = {"sdk_error_type": type(exc).__name__}
-    if not hasattr(exc, "status"):
-        return fields
+    extra = getattr(exc, "details", None)
+    if isinstance(extra, dict):
+        for name in (
+            "sdk_post_order_ms", "sdk_post_started_epoch_ns",
+            "sdk_post_completed_epoch_ns",
+        ):
+            if name in extra:
+                fields[name] = extra[name]
+    fields["sdk_error_message"] = _safe_diagnostic_text(exc)
+    status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+    if status is not None:
+        fields["sdk_status"] = status
     for name in ("status", "code", "retry_after", "restriction"):
         if hasattr(exc, name):
             fields[f"sdk_{name}"] = getattr(exc, name)
-    fields["sdk_error_message"] = _safe_diagnostic_text(exc)
     return fields
+
+
+def _is_definitive_client_rejection(exc: Exception) -> bool:
+    """An explicit 4xx response rejects the request; transport failures remain unknown."""
+    try:
+        status = int(getattr(exc, "status", None) or getattr(exc, "status_code", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    message = str(exc).lower()
+    return (400 <= status < 500 and status not in {408, 409}
+            and "duplicate" not in message and "already exists" not in message)
 
 
 def _is_explicit_fak_no_fill(exc: Exception) -> bool:
@@ -143,6 +169,66 @@ def _field(value: Any, *names: str, default: Any = None) -> Any:
         if candidate is not None:
             return candidate
     return default
+
+
+def _post_amount_diagnostics(response: Any) -> dict[str, str | None]:
+    amounts = {}
+    for field, aliases in (
+        ("making", ("making_amount", "makingAmount", "maker_amount", "makerAmount")),
+        ("taking", ("taking_amount", "takingAmount", "taker_amount", "takerAmount")),
+    ):
+        amount = _field(response, *aliases)
+        amounts[f"post_{field}_amount"] = None if amount is None else _safe_diagnostic_text(amount, limit=80)
+    return amounts
+
+
+def _post_rejection_kind(message: Any, status: Any = None) -> str:
+    reason = str(message or "").lower()
+    if _contains_balance_allowance_rejection(reason):
+        return "insufficient_balance_or_allowance"
+    if "min size" in reason or "minimum size" in reason or "invalid_order_min_size" in reason:
+        return "below_minimum_order"
+    if "tick" in reason:
+        return "invalid_tick_size"
+    if str(status) == "429":
+        return "rate_limited"
+    if str(status) in {"401", "403"}:
+        return "authentication_or_restriction"
+    if str(status) == "425":
+        return "matching_engine_restarting"
+    return "explicit_client_rejection"
+
+
+def _post_fill(response: Any, side: str, requested_qty: float, fee_rate: float) -> Fill | None:
+    status = _event_status(_field(response, "status", default=""))
+    if status not in {"matched", "filled"}:
+        return None
+    making = _field(response, "making_amount", "makingAmount", "maker_amount", "makerAmount")
+    taking = _field(response, "taking_amount", "takingAmount", "taker_amount", "takerAmount")
+    try:
+        maker, taker = Decimal(str(making)), Decimal(str(taking))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    qty, notional = (taker, maker) if side.upper() == "BUY" else (maker, taker)
+    if not (qty.is_finite() and notional.is_finite() and 0 < notional < qty):
+        return None
+    # SDK objects expose display units. The raw camel-case wire payload can
+    # expose integer amounts with six decimals.
+    if qty > Decimal(str(requested_qty)) and isinstance(response, dict) and (
+        "makingAmount" in response and "takingAmount" in response
+        and qty == qty.to_integral_value() and notional == notional.to_integral_value()
+    ):
+        qty, notional = qty.scaleb(-6), notional.scaleb(-6)
+    if not (Decimal("0.000001") <= qty <= Decimal(str(requested_qty))):
+        return None
+    shares, value = float(qty), float(notional)
+    vwap = value / shares
+    return Fill(
+        requested_qty=requested_qty, filled_qty=shares, notional=value,
+        fee=shares * fee_rate * vwap * (1.0 - vwap), vwap=vwap,
+        levels=({"price": vwap, "available_size": shares, "filled_size": shares},),
+        filled_at_epoch=time.time(),
+    )
 
 
 def _event_status(value: Any) -> str:
@@ -242,19 +328,26 @@ class PolymarketLiveExecutor:
 
     _HTTP_KEEPALIVE_INTERVAL_SECONDS = 20.0
     _HTTP_KEEPALIVE_WARNING_INTERVAL_SECONDS = 300.0
-    _MAX_PREPARED_BUY_ORDERS_PER_MARKET = 256
-    _PREPARED_BUY_ORDER_YIELD_EVERY = 1
-    _USER_EVENT_CACHE_LIMIT = 512
-    _USER_TRADE_CACHE_PER_ORDER = 64
+    # SQLite is the durable source of truth; keep only a small working set in RAM.
+    _USER_EVENT_CACHE_LIMIT = 128
+    _USER_TRADE_CACHE_PER_ORDER = 16
     _USER_STREAM_RECONNECT_MAX_SECONDS = 30.0
-    _GTC_REST_CALL_TIMEOUT_SECONDS = 4.0
-    _ORDER_POST_TIMEOUT_SECONDS = 8.0
+    _VERIFIED_MARKET_CACHE_LIMIT = 16
+    # Keep reads bounded while leaving room for the Rust gateway's 7 s SDK
+    # deadline plus its JSON-lines response handoff.
+    _GTC_REST_CALL_TIMEOUT_SECONDS = 8.5
+    _ORDER_POST_TIMEOUT_SECONDS = 9.5
+    _EXACT_BUY_PRESIGN_TTL_SECONDS = 1.0
+    _MAX_EXACT_BUY_PRESIGNED_ORDERS = 32
 
-    def __init__(self, fee_rate: float) -> None:
+    def __init__(self, fee_rate: float, *, store: Store | None = None) -> None:
         self.fee_rate = float(fee_rate)
+        self.store = store
         self.client: Any | None = None
         self._client_context: Any | None = None
-        self._verified_markets: dict[str, tuple[set[str], set[str], Decimal]] = {}
+        self._verified_markets: OrderedDict[
+            str, tuple[set[str], set[str], Decimal]
+        ] = OrderedDict()
         self._timing_hook_clients: set[int] = set()
         self._http_keepalive_task: asyncio.Task[Any] | None = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -266,7 +359,6 @@ class PolymarketLiveExecutor:
             tuple[str, str, str, str], tuple[Market, str, Decimal, int]
         ] = {}
         self._prepared_buy_pool_ready: set[tuple[str, str, str, str]] = set()
-        self._prepared_buy_pool_preparing: set[tuple[str, str, str, str]] = set()
         self._prepared_buy_refills_inflight: set[tuple[str, str, str]] = set()
         self._prepared_sell_orders: dict[
             tuple[str, str, str, str], tuple[Any, int]
@@ -280,12 +372,46 @@ class PolymarketLiveExecutor:
         self._user_order_intents: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._resolved_user_order_intents: OrderedDict[str, str] = OrderedDict()
         self._gtc_cancel_worker: LiveGtcCancelWorker | None = None
+        self._rust_order_gateway: RustOrderGateway | None = None
+        self._order_engine_name = "python"
         self._gtc_cancel_futures: dict[
             str, concurrent.futures.Future[dict[str, Any]]
         ] = {}
+        self._main_loop: asyncio.AbstractEventLoop | None = None
+
+    def _is_connected(self) -> bool:
+        return self._rust_order_gateway is not None or self.client is not None
+
+    async def _cancel_from_worker_loop(self, order_id: str) -> dict[str, Any]:
+        loop = self._main_loop
+        if loop is None or loop.is_closed() or self._rust_order_gateway is None:
+            raise RuntimeError("shared Rust CLOB gateway is unavailable for cancel request")
+        owner = None if self.store is None else self.store.live_order_owner(str(order_id))
+        if (owner is None or bool(owner.get("ownership_conflict"))
+                or str(owner.get("order_type") or "").upper() not in {"GTC", "GTD"}):
+            if self.store is not None:
+                self.store.record_runtime_event(
+                    run_id="rust-cancel-worker",
+                    event_type="live_order_ownership_check_failed",
+                    venue="polymarket",
+                    details={
+                        "order_id": str(order_id),
+                        "owner": owner,
+                        "cancel_skipped": True,
+                    },
+                )
+            raise RuntimeError("refusing to cancel an order without a unique persisted GTC owner")
+        concurrent_future = asyncio.run_coroutine_threadsafe(
+            self._rust_order_gateway.cancel_order(str(order_id)), loop,
+        )
+        return await asyncio.wrap_future(concurrent_future)
 
     async def connect(self) -> None:
-        from polymarket import AsyncSecureClient, RelayerApiKey
+        order_engine = os.environ.get("PAIR_LIVE_ORDER_ENGINE", "rust").strip().casefold()
+        if order_engine != "rust":
+            raise ValueError("PAIR_LIVE_ORDER_ENGINE must be 'rust'; Python CLOB engine is disabled")
+        self._order_engine_name = order_engine
+        self._main_loop = asyncio.get_running_loop()
 
         try:
             private_key = fetch_private_key()
@@ -302,30 +428,69 @@ class PolymarketLiveExecutor:
         wallet = os.environ.get("POLYMARKET_WALLET_ADDRESS", "").strip() or None
         relayer_key = os.environ.get("POLYMARKET_RELAYER_API_KEY", "").strip()
         relayer_address = os.environ.get("POLYMARKET_RELAYER_API_KEY_ADDRESS", "").strip()
-        missing = [
-            name
-            for name, value in (
-                ("POLYMARKET_PRIVATE_KEY", private_key),
-                ("POLYMARKET_RELAYER_API_KEY", relayer_key),
-                ("POLYMARKET_RELAYER_API_KEY_ADDRESS", relayer_address),
+        if order_engine == "rust":
+            if self.store is None:
+                raise ValueError("Rust live order engine requires the durable order-intent Store")
+            wallet_type = os.environ.get("PAIR_POLYMARKET_WALLET_TYPE", "").strip()
+            missing = [
+                name for name, value in (
+                    ("POLYMARKET_PRIVATE_KEY", private_key),
+                    ("PAIR_POLYMARKET_WALLET_TYPE", wallet_type),
+                ) if not value
+            ]
+            if wallet_type.upper() != "EOA" and not wallet:
+                missing.append("POLYMARKET_WALLET_ADDRESS")
+            if missing:
+                raise ValueError("Rust live mode requires credentials: " + ", ".join(missing))
+            rust_gateway = RustOrderGateway(
+                private_key=private_key,
+                wallet=wallet,
+                wallet_type=wallet_type,
             )
-            if not value
-        ]
-        if missing:
-            raise ValueError("live mode requires credentials: " + ", ".join(missing))
+            rust_gateway.set_event_handler(self._on_rust_gateway_event)
+            self._rust_order_gateway = rust_gateway
+            try:
+                await rust_gateway.start()
+            except Exception:
+                await self.close()
+                raise
+            connected_wallet = str(rust_gateway.connected_wallet or wallet or "unknown")
+            connected_type = str(rust_gateway.connected_wallet_type or wallet_type)
+        else:
+            from polymarket import AsyncSecureClient, RelayerApiKey
 
-        context = await AsyncSecureClient.create(
-            private_key=private_key,
-            wallet=wallet,
-            api_key=RelayerApiKey(key=relayer_key, address=relayer_address),
-        )
-        self._client_context = context
-        self.client = await context.__aenter__()
+            missing = [
+                name
+                for name, value in (
+                    ("POLYMARKET_PRIVATE_KEY", private_key),
+                    ("POLYMARKET_RELAYER_API_KEY", relayer_key),
+                    ("POLYMARKET_RELAYER_API_KEY_ADDRESS", relayer_address),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError("live mode requires credentials: " + ", ".join(missing))
+
+            context = await AsyncSecureClient.create(
+                private_key=private_key,
+                wallet=wallet,
+                api_key=RelayerApiKey(key=relayer_key, address=relayer_address),
+            )
+            self._client_context = context
+            self.client = await context.__aenter__()
+            connected_wallet = str(_field(self.client, "wallet", default=wallet or "unknown"))
+            connected_type = str(_field(self.client, "wallet_type", default="unknown"))
+            if wallet and connected_wallet.lower() != wallet.lower():
+                await self.close()
+                raise ValueError("connected Polymarket wallet does not match POLYMARKET_WALLET_ADDRESS")
         cancel_worker = LiveGtcCancelWorker(
             private_key=private_key,
-            wallet=wallet,
+            wallet=connected_wallet,
             relayer_key=relayer_key,
             relayer_address=relayer_address,
+            order_engine=order_engine,
+            wallet_type=connected_type,
+            cancel_callback=self._cancel_from_worker_loop if order_engine == "rust" else None,
         )
         self._gtc_cancel_worker = cancel_worker
         try:
@@ -333,20 +498,46 @@ class PolymarketLiveExecutor:
         except Exception:
             await self.close()
             raise
-        self._install_http_timing_hooks()
-        self._http_keepalive_task = asyncio.create_task(
-            self._keep_order_http_connection_alive(),
-            name="polymarket-order-http-keepalive",
-        )
-        connected_wallet = str(_field(self.client, "wallet", default=wallet or "unknown"))
-        connected_type = str(_field(self.client, "wallet_type", default="unknown"))
-        if wallet and connected_wallet.lower() != wallet.lower():
-            await self.close()
-            raise ValueError("connected Polymarket wallet does not match POLYMARKET_WALLET_ADDRESS")
+        if order_engine == "python":
+            self._install_http_timing_hooks()
+            self._http_keepalive_task = asyncio.create_task(
+                self._keep_order_http_connection_alive(),
+                name="polymarket-order-http-keepalive",
+            )
         logger.info("LIVE_ACCOUNT_CONNECTED wallet=%s wallet_type=%s", connected_wallet, connected_type)
-        self._user_stream_task = asyncio.create_task(
-            self._run_user_stream(), name="polymarket-user-order-stream"
+        if order_engine == "python":
+            self._user_stream_task = asyncio.create_task(
+                self._run_user_stream(), name="polymarket-user-order-stream"
+            )
+
+    async def _on_rust_gateway_event(self, message: dict[str, Any]) -> None:
+        if message.get("type") == "stream_status":
+            stream_state = str(message.get("state", "")).lower()
+            connected = stream_state == "connected"
+            self._user_stream_connected = connected
+            if stream_state in {"connected", "subscribed"}:
+                self._schedule_user_stream_reconciliation()
+            return
+        event_type = str(message.get("event_type", "") or "").lower()
+        payload = message.get("payload")
+        if event_type in {"order", "trade"} and isinstance(payload, dict):
+            await self._record_user_event({"type": event_type, "payload": payload}, source="RUST_USER_WS")
+
+    def _schedule_user_stream_reconciliation(self) -> None:
+        task = asyncio.create_task(
+            self._reconcile_user_stream_gap(), name="polymarket-user-stream-reconciliation",
         )
+        self._background_tasks.add(task)
+
+        def report(done: asyncio.Task[Any]) -> None:
+            self._background_tasks.discard(done)
+            if done.cancelled():
+                return
+            error = done.exception()
+            if error is not None:
+                logger.warning("LIVE_USER_WS_RECONCILIATION_FAILED error_type=%s", type(error).__name__)
+
+        task.add_done_callback(report)
 
     def _remember_user_order(self, order_id: str, payload: Any, source: str) -> None:
         if not order_id:
@@ -364,12 +555,12 @@ class PolymarketLiveExecutor:
                 previous = Decimal(str(state.get("size_matched", "-1")))
                 if qty.is_finite() and qty >= 0:
                     state["size_matched"] = format(max(qty, previous), "f")
-                    if source == "USER_WS":
+                    if str(source).upper().endswith("USER_WS"):
                         previous_ws = Decimal(str(state.get("user_ws_size_matched", "-1")))
                         state["user_ws_size_matched"] = format(max(qty, previous_ws), "f")
             except (InvalidOperation, TypeError, ValueError):
                 pass
-        if source == "USER_WS" and status:
+        if str(source).upper().endswith("USER_WS") and status:
             old_ws_status = _event_status(state.get("user_ws_status", ""))
             if not (old_ws_status in terminal and status not in terminal):
                 state["user_ws_status"] = status
@@ -408,7 +599,7 @@ class PolymarketLiveExecutor:
         self._user_order_intents.pop(key, None)
         self._resolved_user_order_intents.pop(key, None)
 
-    def _associate_user_order_intent(self, order_id: str, payload: Any) -> None:
+    def _associate_user_order_intent(self, order_id: str, payload: Any) -> str | None:
         asset_id = str(_field(payload, "asset_id", "assetId", "token_id", "tokenId", default="") or "")
         condition_id = str(_field(payload, "market", "condition_id", "conditionId", default="") or "").lower()
         side = _event_status(_field(payload, "side", default="")).upper()
@@ -418,12 +609,12 @@ class PolymarketLiveExecutor:
             payload, "created_at", "createdAt", "timestamp", default=None,
         ))
         if not asset_id or side not in {"BUY", "SELL"} or raw_size is None or raw_price is None:
-            return
+            return None
         try:
             size = Decimal(str(raw_size))
             price = Decimal(str(raw_price))
         except (InvalidOperation, TypeError, ValueError):
-            return
+            return None
         matches = []
         for intent_key, intent in self._user_order_intents.items():
             if asset_id != intent["asset_id"] or side != intent["side"]:
@@ -443,23 +634,28 @@ class PolymarketLiveExecutor:
                 continue
             matches.append(intent_key)
         if len(matches) != 1:
-            return
+            return None
         intent_key = matches[0]
         self._resolved_user_order_intents[intent_key] = str(order_id)
         self._resolved_user_order_intents.move_to_end(intent_key)
         while len(self._resolved_user_order_intents) > self._USER_EVENT_CACHE_LIMIT:
             old_key, _ = self._resolved_user_order_intents.popitem(last=False)
             self._user_order_intents.pop(old_key, None)
+        return intent_key
 
     async def find_open_order_for_intent(
         self, *, asset_id: str, condition_id: str, side: str,
         requested_qty: float, price: Any, intent_epoch: float,
     ) -> tuple[str | None, dict[str, Any]]:
         """Find a unique matching open order after a POST reply was lost."""
-        if self.client is None:
+        if not self._is_connected():
             raise LiveOrderUnknown("Polymarket account is disconnected during order-intent lookup")
 
         async def collect() -> list[Any]:
+            if self._rust_order_gateway is not None:
+                return await self._rust_order_gateway.list_open_orders(
+                    asset_id=asset_id, condition_id=condition_id,
+                )
             rows = []
             async for item in self.client.list_open_orders(
                 asset_id=asset_id, market=condition_id,
@@ -514,9 +710,15 @@ class PolymarketLiveExecutor:
 
     async def _post_order_with_timeout(self, signed_order: Any) -> Any:
         """Bound the caller wait without waiting for cancellation-resistant SDK I/O."""
-        if self.client is None:
+        if isinstance(signed_order, PreparedRustOrder):
+            if self._rust_order_gateway is None:
+                raise RuntimeError("Rust prepared order has no running gateway")
+            post_call = self._rust_order_gateway.post_prepared(signed_order)
+        elif self.client is not None:
+            post_call = self.client.post_order(signed_order)
+        else:
             raise RuntimeError("Polymarket account is disconnected")
-        task = asyncio.ensure_future(self.client.post_order(signed_order))
+        task = asyncio.ensure_future(post_call)
 
         def consume_late_result(done_task: asyncio.Future[Any]) -> None:
             if done_task.cancelled():
@@ -540,8 +742,69 @@ class PolymarketLiveExecutor:
             )
         return task.result()
 
+    async def _cancel_live_order(self, order_id: str) -> Any:
+        if self._rust_order_gateway is not None:
+            return await self._rust_order_gateway.cancel_order(order_id)
+        if self.client is None:
+            raise RuntimeError("Polymarket account is disconnected")
+        return await self.client.cancel_order(order_id=order_id)
+
+    async def _get_order_state(self, order_id: str) -> Any:
+        if self._rust_order_gateway is not None:
+            result = await self._rust_order_gateway.get_order(order_id)
+        elif self.client is not None:
+            result = await self.client.get_order(order_id=order_id)
+        else:
+            raise RuntimeError("Polymarket account is disconnected")
+        if self.store is not None:
+            normalized = self._plain_user_payload("order", result)
+            self.store.record_live_exchange_event(
+                source="REST", entity_type="order", payload=normalized,
+            )
+            self._remember_user_order(str(order_id), normalized, "REST")
+        return result
+
+    @staticmethod
+    def _record_rust_post_timing(
+        response: Any,
+        trace: dict[str, Any],
+        timing_context: dict[str, Any] | None,
+    ) -> None:
+        if not isinstance(response, dict) or "sdk_post_order_ms" not in response:
+            return
+        timing = {
+            "order_engine": "rust",
+            "rust_sdk_post_order_ms": response.get("sdk_post_order_ms"),
+            "rust_sdk_post_started_epoch_ns": response.get("sdk_post_started_epoch_ns"),
+            "rust_sdk_post_completed_epoch_ns": response.get("sdk_post_completed_epoch_ns"),
+            "rust_post_timing_source": "official_sdk_client_call",
+        }
+        trace.update(timing)
+        if isinstance(timing_context, dict):
+            timing_context.update(timing)
+
+    @staticmethod
+    def _record_rust_post_failure(
+        exc: Exception,
+        timing_context: dict[str, Any] | None,
+    ) -> None:
+        if not isinstance(exc, RustOrderGatewayError) or not isinstance(timing_context, dict):
+            return
+        timing_context["order_engine"] = "rust"
+        mapping = {
+            "sdk_post_order_ms": "rust_sdk_post_order_ms",
+            "sdk_post_started_epoch_ns": "rust_sdk_post_started_epoch_ns",
+            "sdk_post_completed_epoch_ns": "rust_sdk_post_completed_epoch_ns",
+        }
+        for source, target in mapping.items():
+            if source in exc.details:
+                timing_context[target] = exc.details[source]
+        if any(source in exc.details for source in mapping):
+            timing_context["rust_post_timing_source"] = "official_sdk_client_call"
+
     def _remember_user_trade(self, order_id: str, trade_id: str, size: Any,
-                             price: Any, status: str, source: str) -> None:
+                             price: Any, status: str, source: str,
+                             matched_at: Any = None) -> None:
         if not order_id or not trade_id:
             return
         try:
@@ -557,8 +820,9 @@ class PolymarketLiveExecutor:
         terminal_statuses = {"FAILED", "MINED", "CONFIRMED"}
         if previous_status in terminal_statuses and status not in terminal_statuses:
             status = previous_status
-        trades[trade_id] = {"size": qty, "price": px,
-                            "status": status, "source": source}
+        trades[trade_id] = {"size": qty, "price": px, "status": status,
+                            "source": source,
+                            "matched_at_epoch": _epoch_seconds(matched_at)}
         trades.move_to_end(trade_id)
         while len(trades) > self._USER_TRADE_CACHE_PER_ORDER:
             trades.popitem(last=False)
@@ -567,95 +831,482 @@ class PolymarketLiveExecutor:
             self._user_trade_rows.popitem(last=False)
         self._user_state_changed.set()
 
-    def _cached_user_trades(self, order_id: str) -> dict[str, tuple[str, Decimal, Decimal, str]]:
+    @staticmethod
+    def _plain_user_payload(kind: str, payload: Any) -> dict[str, Any]:
+        def value(*names: str) -> Any:
+            item = _field(payload, *names)
+            if item is None:
+                return None
+            if isinstance(item, (str, int, float, bool, list, dict)):
+                return item
+            return str(item)
+
+        if kind == "order":
+            fields = (
+                ("id", ("id", "order_id", "orderId")),
+                ("market", ("market", "condition_id", "conditionId")),
+                ("asset_id", ("asset_id", "assetId", "token_id", "tokenId")),
+                ("side", ("side",)), ("price", ("price",)),
+                ("original_size", ("original_size", "originalSize", "size")),
+                ("size_matched", ("size_matched", "sizeMatched")),
+                ("timestamp", ("timestamp", "created_at", "createdAt")),
+                ("status", ("status",)),
+            )
+            output = {name: value(*aliases) for name, aliases in fields}
+            associated = value("associate_trades", "associateTrades")
+            if associated is not None:
+                output["associate_trades"] = associated
+            output["side"] = _event_status(output.get("side", "")).upper()
+            output["status"] = _event_status(output.get("status", "")).upper()
+            return {key: item for key, item in output.items() if item is not None}
+
+        fields = (
+            ("id", ("id", "trade_id", "tradeId")),
+            ("market", ("market", "condition_id", "conditionId")),
+            ("asset_id", ("asset_id", "assetId", "token_id", "tokenId")),
+            ("side", ("side",)), ("size", ("size", "amount")),
+            ("price", ("price",)), ("status", ("status",)),
+            ("taker_order_id", ("taker_order_id", "takerOrderId")),
+            ("match_time", ("matched_at", "matchedAt", "match_time", "matchTime", "matchtime")),
+            ("last_update", ("last_update", "lastUpdate", "timestamp")),
+        )
+        output = {name: value(*aliases) for name, aliases in fields}
+        output["side"] = _event_status(output.get("side", "")).upper()
+        output["status"] = _event_status(output.get("status", "")).upper()
+        makers = _field(payload, "maker_orders", "makerOrders", default=()) or ()
+        output["maker_orders"] = [
+            {
+                "order_id": str(_field(maker, "order_id", "orderId", default="") or ""),
+                "asset_id": str(_field(maker, "asset_id", "assetId", default="") or ""),
+                "matched_amount": str(_field(maker, "matched_amount", "matchedAmount", "size", default="") or ""),
+                "price": str(_field(maker, "price", default=output.get("price") or "") or ""),
+                "side": _event_status(_field(maker, "side", default=output.get("side") or "")).upper(),
+            }
+            for maker in makers
+        ]
+        return {key: item for key, item in output.items() if item is not None}
+
+    def _cached_user_trades(
+        self, order_id: str,
+    ) -> dict[str, tuple[str, Decimal, Decimal, str, float | None]]:
         rows = {}
-        for trade_id, item in self._user_trade_rows.get(order_id, {}).items():
+        cached = dict(self._user_trade_rows.get(order_id, {}))
+        if self.store is not None:
+            for item in self.store.live_user_trade_rows(order_id):
+                cached[str(item["trade_id"])] = {
+                    "size": Decimal(str(item["size"])),
+                    "price": Decimal(str(item["price"])),
+                    "status": str(item["status"] or "").upper(),
+                    "source": str(item.get("source") or "UNKNOWN").upper(),
+                    "matched_at_epoch": item.get("matched_at"),
+                }
+        for trade_id, item in cached.items():
             status = str(item.get("status", "")).upper()
             if status == "FAILED":
                 continue
-            if item.get("source") == "REST" or status in {"MINED", "CONFIRMED"}:
-                rows[trade_id] = (trade_id, item["size"], item["price"], status)
+            if str(item.get("source") or "").upper() == "REST" or status in {"MINED", "CONFIRMED"}:
+                rows[trade_id] = (
+                    trade_id, item["size"], item["price"], status,
+                    item.get("matched_at_epoch"),
+                )
         return rows
 
-    async def _record_user_event(self, event: Any) -> None:
+    async def _record_user_event(self, event: Any, *, source: str = "USER_WS") -> None:
         kind, payload = _user_event_payload(event)
+        if kind not in {"order", "trade"}:
+            return
+        normalized = self._plain_user_payload(kind, payload)
+        if self.store is not None:
+            # SQLite commit completes before the in-memory projection is updated.
+            self.store.record_live_exchange_event(
+                source=source, entity_type=kind, payload=normalized,
+            )
         if kind == "order":
             oid = str(_field(payload, "id", "order_id", "orderId", default="") or "")
-            self._remember_user_order(oid, payload, "USER_WS")
-            self._associate_user_order_intent(oid, payload)
-            return
-        if kind != "trade":
+            self._remember_user_order(oid, normalized, source)
+            intent_key = self._associate_user_order_intent(oid, payload)
+            if intent_key and self.store is not None:
+                self.store.attach_live_order_intent_order_id(
+                    intent_id=intent_key, order_id=oid,
+                    event_type="LIVE_USER_WS_ORDER_INTENT_MATCHED",
+                    details={"source": source, "status": normalized.get("status")},
+                )
             return
         tid = str(_field(payload, "id", "trade_id", "tradeId", default="") or "")
         status = _event_status(_field(payload, "status", default="")).upper()
         size, price = _field(payload, "size", "amount"), _field(payload, "price")
+        matched_at = _field(
+            payload, "matched_at", "matchedAt", "match_time", "matchTime",
+            "timestamp", "created_at", "createdAt",
+        )
         taker = str(_field(payload, "taker_order_id", "takerOrderId", default="") or "")
         if taker:
-            self._remember_user_trade(taker, tid, size, price, status, "USER_WS")
+            self._remember_user_trade(taker, tid, size, price, status, source, matched_at)
         for maker in (_field(payload, "maker_orders", "makerOrders", default=()) or ()):
             oid = str(_field(maker, "order_id", "orderId", default="") or "")
             qty = _field(maker, "matched_amount", "matchedAmount", "size")
             if oid:
                 maker_price = _field(maker, "price", default=price)
-                self._remember_user_trade(oid, tid, qty, maker_price, status, "USER_WS")
+                self._remember_user_trade(oid, tid, qty, maker_price, status, source, matched_at)
 
     async def _fetch_account_trade_rows(self, order_id: str, asset_id: str,
-                                        condition_id: str) -> dict[str, tuple[str, Decimal, Decimal, str]]:
-        if self.client is None:
+                                        condition_id: str) -> dict[str, tuple[str, Decimal, Decimal, str, float | None]]:
+        if not self._is_connected():
             raise RuntimeError("Polymarket account is disconnected")
-        paginator = self.client.list_account_trades(asset_id=asset_id, market=condition_id)
+        # Filter by condition only. Filtering by asset_id drops maker-side fills:
+        # the trade row's top-level asset can be the counterparty's complementary token.
+        if self._rust_order_gateway is not None:
+            trade_rows: Any = await self._rust_order_gateway.list_account_trades(condition_id=condition_id)
+        else:
+            assert self.client is not None
+            paginator = self.client.list_account_trades(market=condition_id)
+            trade_rows = paginator.iter_items()
         rows = {}
-        async for trade in paginator.iter_items():
-            trade_status = _event_status(_field(trade, "status", default="")).upper()
-            if trade_status == "FAILED":
-                continue
-            tid = str(_field(trade, "id", "trade_id", "tradeId", default="") or "")
-            taker = str(_field(trade, "taker_order_id", "takerOrderId", default="") or "")
-            qty = _field(trade, "size", "amount") if taker == order_id else None
-            trade_price = _field(trade, "price")
-            if qty is None:
-                for maker in (_field(trade, "maker_orders", "makerOrders", default=()) or ()):
-                    if str(_field(maker, "order_id", "orderId", default="") or "") == order_id:
-                        qty = _field(maker, "matched_amount", "matchedAmount", "size")
-                        trade_price = _field(maker, "price", default=trade_price)
-                        break
-            if qty is None:
-                continue
-            try:
-                size, price = Decimal(str(qty)), Decimal(str(trade_price))
-            except (InvalidOperation, TypeError, ValueError):
-                continue
-            if not (size.is_finite() and size > 0 and price.is_finite() and price > 0):
-                continue
-            if not tid:
-                continue
-            rows[tid] = (tid, size, price, trade_status)
+        if isinstance(trade_rows, list):
+            iterator = trade_rows
+        else:
+            iterator = trade_rows
+        if hasattr(iterator, "__aiter__"):
+            async for trade in iterator:
+                row = self._trade_row_for_order(
+                    trade, order_id=order_id, asset_id=asset_id,
+                )
+                if row is None:
+                    continue
+                tid, size, price, trade_status, matched_epoch, normalized = row
+                rows[tid] = (tid, size, price, trade_status, matched_epoch)
+                if self.store is not None:
+                    self.store.record_live_exchange_event(
+                        source="REST", entity_type="trade", payload=normalized,
+                    )
+        else:
+            for trade in iterator:
+                row = self._trade_row_for_order(
+                    trade, order_id=order_id, asset_id=asset_id,
+                )
+                if row is None:
+                    continue
+                tid, size, price, trade_status, matched_epoch, normalized = row
+                rows[tid] = (tid, size, price, trade_status, matched_epoch)
+                if self.store is not None:
+                    self.store.record_live_exchange_event(
+                        source="REST", entity_type="trade", payload=normalized,
+                    )
         return rows
 
+    async def _fetch_condition_trade_history(self, condition_id: str) -> int:
+        """Persist recent account trades so an intent with a lost POST reply can be recovered."""
+        if not self._is_connected():
+            raise RuntimeError("Polymarket account is disconnected")
+        if self._rust_order_gateway is not None:
+            trade_rows: Any = await self._rust_order_gateway.list_account_trades(
+                condition_id=condition_id,
+            )
+        else:
+            assert self.client is not None
+            trade_rows = self.client.list_account_trades(market=condition_id).iter_items()
+
+        count = 0
+        if hasattr(trade_rows, "__aiter__"):
+            async for trade in trade_rows:
+                await self._record_user_event({"type": "trade", "payload": trade}, source="REST")
+                count += 1
+        else:
+            for trade in trade_rows:
+                await self._record_user_event({"type": "trade", "payload": trade}, source="REST")
+                count += 1
+        return count
+
+    def _trade_row_for_order(
+        self, trade: Any, *, order_id: str, asset_id: str,
+    ) -> tuple[str, Decimal, Decimal, str, float | None, dict[str, Any]] | None:
+        trade_status = _event_status(_field(trade, "status", default="")).upper()
+        if trade_status == "FAILED":
+            return None
+        tid = str(_field(trade, "id", "trade_id", "tradeId", default="") or "")
+        taker = str(_field(trade, "taker_order_id", "takerOrderId", default="") or "")
+        qty = _field(trade, "size", "amount") if taker == order_id else None
+        trade_price = _field(trade, "price")
+        matched_at = _field(
+            trade, "matched_at", "matchedAt", "match_time", "matchTime",
+            "timestamp", "created_at", "createdAt",
+        )
+        row_asset = str(_field(trade, "asset_id", "assetId", default="") or "")
+        if taker == order_id and row_asset and row_asset != str(asset_id):
+            return None
+        if qty is None:
+            for maker in (_field(trade, "maker_orders", "makerOrders", default=()) or ()):
+                if str(_field(maker, "order_id", "orderId", default="") or "") == order_id:
+                    maker_asset = str(_field(maker, "asset_id", "assetId", default="") or "")
+                    if maker_asset and maker_asset != str(asset_id):
+                        return None
+                    qty = _field(maker, "matched_amount", "matchedAmount", "size")
+                    trade_price = _field(maker, "price", default=trade_price)
+                    matched_at = _field(
+                        maker, "match_time", "matchTime", "timestamp", default=matched_at,
+                    )
+                    break
+        if qty is None:
+            return None
+        try:
+            size, price = Decimal(str(qty)), Decimal(str(trade_price))
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+        if not (size.is_finite() and size > 0 and price.is_finite() and price > 0):
+            return None
+        if not tid:
+            return None
+        normalized = self._plain_user_payload("trade", trade)
+        if not normalized.get("taker_order_id"):
+            normalized["taker_order_id"] = taker
+        if not normalized.get("maker_orders"):
+            normalized["maker_orders"] = [
+                {
+                    "order_id": str(_field(maker, "order_id", "orderId", default="") or ""),
+                    "asset_id": str(_field(maker, "asset_id", "assetId", default="") or ""),
+                    "matched_amount": str(_field(maker, "matched_amount", "matchedAmount", "size", default="") or ""),
+                    "price": str(_field(maker, "price", default=trade_price) or ""),
+                    "side": _event_status(_field(maker, "side", default="")).upper(),
+                }
+                for maker in (_field(trade, "maker_orders", "makerOrders", default=()) or ())
+            ]
+        return tid, size, price, trade_status, _epoch_seconds(matched_at), normalized
+
     async def _reconcile_user_stream_gap(self) -> None:
-        if self.client is None:
+        if not self._is_connected():
             return
         try:
-            async for order in self.client.list_open_orders().iter_items():
+            async def collect_open_orders() -> list[Any]:
+                if self._rust_order_gateway is not None:
+                    return await self._rust_order_gateway.list_open_orders()
+                assert self.client is not None
+                return [item async for item in self.client.list_open_orders().iter_items()]
+
+            open_orders = await asyncio.wait_for(collect_open_orders(), timeout=9.5)
+            for order in open_orders:
                 oid = str(_field(order, "id", "order_id", "orderId", default="") or "")
-                self._remember_user_order(oid, order, "REST_OPEN_ORDERS")
+                if oid:
+                    await self._record_user_event({"type": "order", "payload": order}, source="REST")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("LIVE_USER_WS_RECONNECT_OPEN_ORDERS_FAILED error_type=%s", type(exc).__name__)
         for oid, context in list(self._tracked_gtc_orders.items()):
-            if self.client is None:
+            if not self._is_connected():
                 return
             try:
-                rows = await self._fetch_account_trade_rows(
-                    oid, context["asset_id"], context["condition_id"]
+                rows = await asyncio.wait_for(
+                    self._fetch_account_trade_rows(
+                        oid, context["asset_id"], context["condition_id"]
+                    ),
+                    timeout=9.5,
                 )
-                for tid, qty, price, status in rows.values():
-                    self._remember_user_trade(oid, tid, qty, price, status, "REST")
+                for tid, qty, price, status, matched_at in rows.values():
+                    self._remember_user_trade(oid, tid, qty, price, status, "REST", matched_at)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("LIVE_USER_WS_RECONNECT_TRADE_RECONCILIATION_FAILED error_type=%s", type(exc).__name__)
+        if self.store is not None:
+            hydrated_trade_conditions: set[str] = set()
+            for intent in self.store.live_order_intents_for_recovery():
+                order_id = str(intent.get("order_id") or "")
+                condition_id = str(intent.get("condition_id") or "")
+                asset_id = str(intent.get("asset_id") or "")
+                side = str(intent.get("side") or "").upper()
+                if not condition_id or not asset_id or side not in {"BUY", "SELL"}:
+                    continue
+                order_state: Any = None
+                try:
+                    if not order_id:
+                        intent_epoch = _epoch_seconds(intent.get("created_at"))
+                        expected_price = intent.get("limit_price")
+                        expected_qty = float(intent.get("requested_qty") or 0.0)
+                        order_type = str(intent.get("order_type") or "").upper()
+                        open_lookup_ambiguous = False
+
+                        # First resolve an accepted-but-unfilled GTC by its exact
+                        # server order fields. A lookup is evidence gathering only;
+                        # ambiguity leaves the durable intent pending.
+                        if (intent_epoch is not None and expected_price is not None
+                                and expected_qty > 0 and order_type in {"GTC", "GTD"}):
+                            try:
+                                open_order_id, lookup = await asyncio.wait_for(
+                                    self.find_open_order_for_intent(
+                                        asset_id=asset_id,
+                                        condition_id=condition_id,
+                                        side=side,
+                                        requested_qty=expected_qty,
+                                        price=expected_price,
+                                        intent_epoch=intent_epoch,
+                                    ),
+                                    timeout=9.5,
+                                )
+                                if open_order_id:
+                                    self.store.attach_live_order_intent_order_id(
+                                        intent_id=str(intent["intent_id"]),
+                                        order_id=open_order_id,
+                                        event_type="LIVE_RESTART_OPEN_ORDER_RECOVERED",
+                                        details=lookup,
+                                    )
+                                    order_id = open_order_id
+                                    logger.info(
+                                        "LIVE_PERSISTED_ORDER_ID_RECOVERED source=REST_OPEN_ORDERS order_id=%s",
+                                        order_id[:12],
+                                    )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                open_lookup_ambiguous = (
+                                    isinstance(exc, LiveOrderUnknown)
+                                    and int(exc.diagnostic_fields.get("candidate_count", 0) or 0) > 1
+                                )
+                                logger.warning(
+                                    "LIVE_PERSISTED_OPEN_ORDER_LOOKUP_FAILED intent_id=%s error_type=%s",
+                                    str(intent.get("intent_id", ""))[:16], type(exc).__name__,
+                                )
+
+                        # If no open order remains, hydrate the condition's
+                        # authoritative trade history, then map a trade's order
+                        # ID back only when exactly one order matches the saved
+                        # intent identity. This covers accepted GTCs that filled
+                        # before their POST response/order event was persisted.
+                        if (not order_id and not open_lookup_ambiguous
+                                and intent_epoch is not None):
+                            if condition_id not in hydrated_trade_conditions:
+                                await asyncio.wait_for(
+                                    self._fetch_condition_trade_history(condition_id),
+                                    timeout=9.5,
+                                )
+                                hydrated_trade_conditions.add(condition_id)
+                            candidates = self.store.live_rest_trade_order_candidates(
+                                condition_id=condition_id,
+                                asset_id=asset_id,
+                                after_epoch=max(0.0, intent_epoch - 180.0),
+                                before_epoch=intent_epoch + 180.0,
+                            )
+                            if len(candidates) > 16:
+                                logger.warning(
+                                    "LIVE_PERSISTED_ORDER_ID_RECOVERY_AMBIGUOUS intent_id=%s candidate_count=%d",
+                                    str(intent.get("intent_id", ""))[:16], len(candidates),
+                                )
+                            else:
+                                expected_size = Decimal(str(expected_qty))
+                                expected_price_invalid = False
+                                try:
+                                    expected_limit = (
+                                        None if expected_price is None
+                                        else Decimal(str(expected_price))
+                                    )
+                                except (InvalidOperation, TypeError, ValueError):
+                                    expected_limit = None
+                                    expected_price_invalid = True
+                                if expected_price_invalid:
+                                    logger.warning(
+                                        "LIVE_PERSISTED_ORDER_ID_RECOVERY_INVALID_INTENT_PRICE intent_id=%s",
+                                        str(intent.get("intent_id", ""))[:16],
+                                    )
+                                    candidates = []
+                                semaphore = asyncio.Semaphore(4)
+
+                                async def inspect_candidate(candidate_id: str) -> tuple[str, Any] | None:
+                                    async with semaphore:
+                                        candidate_state = await asyncio.wait_for(
+                                            self._get_order_state(candidate_id), timeout=8.5,
+                                        )
+                                    current_owner = self.store.live_order_owner(candidate_id)
+                                    if (current_owner is not None
+                                            and (bool(current_owner.get("ownership_conflict"))
+                                                 or str(current_owner.get("intent_id") or "")
+                                                 != str(intent.get("intent_id") or ""))):
+                                        return None
+                                    candidate_asset = str(_field(
+                                        candidate_state, "asset_id", "assetId", "token_id", "tokenId",
+                                        default="",
+                                    ) or "")
+                                    candidate_market = str(_field(
+                                        candidate_state, "market", "condition_id", "conditionId",
+                                        default="",
+                                    ) or "").lower()
+                                    candidate_side = _event_status(
+                                        _field(candidate_state, "side", default="")
+                                    ).upper()
+                                    try:
+                                        candidate_size = Decimal(str(_field(
+                                            candidate_state, "original_size", "originalSize", "size",
+                                            default="",
+                                        )))
+                                        candidate_price = Decimal(str(_field(
+                                            candidate_state, "price", default="",
+                                        )))
+                                    except (InvalidOperation, TypeError, ValueError):
+                                        return None
+                                    candidate_epoch = _epoch_seconds(_field(
+                                        candidate_state, "created_at", "createdAt", "timestamp",
+                                        default=None,
+                                    ))
+                                    if (candidate_asset != asset_id
+                                            or candidate_side != side
+                                            or candidate_market != condition_id.lower()
+                                            or abs(candidate_size - expected_size) > Decimal("0.0001")
+                                            or (expected_limit is not None
+                                                and abs(candidate_price - expected_limit) > Decimal("0.000001"))
+                                            or (candidate_epoch is not None
+                                                and abs(candidate_epoch - intent_epoch) > 180.0)):
+                                        return None
+                                    return candidate_id, candidate_state
+
+                                inspections = await asyncio.gather(
+                                    *(inspect_candidate(candidate_id) for candidate_id in candidates),
+                                    return_exceptions=True,
+                                )
+                                matching = [
+                                    item for item in inspections
+                                    if isinstance(item, tuple) and len(item) == 2
+                                ]
+                                if len(matching) == 1:
+                                    order_id, order_state = matching[0]
+                                    self.store.attach_live_order_intent_order_id(
+                                        intent_id=str(intent["intent_id"]),
+                                        order_id=order_id,
+                                        event_type="LIVE_RESTART_TRADE_ORDER_RECOVERED",
+                                        details={
+                                            "lookup_source": "REST_ACCOUNT_TRADES_AND_ORDER_IDENTITY",
+                                            "candidate_count": len(candidates),
+                                        },
+                                    )
+                                    logger.info(
+                                        "LIVE_PERSISTED_ORDER_ID_RECOVERED source=REST_ACCOUNT_TRADES order_id=%s",
+                                        order_id[:12],
+                                    )
+                                elif len(matching) > 1:
+                                    logger.warning(
+                                        "LIVE_PERSISTED_ORDER_ID_RECOVERY_AMBIGUOUS intent_id=%s match_count=%d",
+                                        str(intent.get("intent_id", ""))[:16], len(matching),
+                                    )
+                                elif candidates and any(isinstance(item, BaseException) for item in inspections):
+                                    logger.warning(
+                                        "LIVE_PERSISTED_ORDER_ID_RECOVERY_INCOMPLETE intent_id=%s candidate_count=%d",
+                                        str(intent.get("intent_id", ""))[:16], len(candidates),
+                                    )
+
+                    if not order_id:
+                        continue
+                    if order_state is None:
+                        await asyncio.wait_for(self._get_order_state(order_id), timeout=9.5)
+                    rows = await asyncio.wait_for(
+                        self._fetch_account_trade_rows(order_id, asset_id, condition_id),
+                        timeout=9.5,
+                    )
+                    for tid, qty, price, status, matched_at in rows.values():
+                        self._remember_user_trade(order_id, tid, qty, price, status, "REST", matched_at)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "LIVE_PERSISTED_ORDER_RECOVERY_RECONCILIATION_FAILED order_id=%s error_type=%s",
+                        order_id[:12], type(exc).__name__,
+                    )
 
     async def _run_user_stream(self) -> None:
         from polymarket.streams import UserSpec
@@ -667,7 +1318,7 @@ class PolymarketLiveExecutor:
                     self._user_stream_connected = True
                     retry = 1.0
                     logger.info("LIVE_USER_WS_CONNECTED markets=all")
-                    await self._reconcile_user_stream_gap()
+                    self._schedule_user_stream_reconciliation()
                     async for event in events:
                         try:
                             await self._record_user_event(event)
@@ -713,7 +1364,7 @@ class PolymarketLiveExecutor:
             ws_trade_qty = sum((
                 item["size"]
                 for item in self._user_trade_rows.get(order_id, {}).values()
-                if item.get("source") == "USER_WS"
+                if str(item.get("source") or "").upper().endswith("USER_WS")
                 and str(item.get("status", "")).upper() != "FAILED"
             ), Decimal("0"))
             if (status in {"matched", "filled"}
@@ -877,57 +1528,6 @@ class PolymarketLiveExecutor:
     ) -> tuple[str, str, str]:
         return (str(asset_id), size, format(Decimal(str(price)), "f"))
 
-    def _schedule_prepared_buy_order_refill(
-        self,
-        key: tuple[str, str, str],
-        pool_key: tuple[str, str, str, str],
-    ) -> None:
-        if self.client is None or key in self._prepared_buy_refills_inflight:
-            return
-        spec = self._prepared_buy_pool_specs.get(pool_key)
-        if spec is None:
-            return
-        market, size, _, _ = spec
-        if market.end_ns <= time.time_ns():
-            return
-        self._prepared_buy_refills_inflight.add(key)
-        task = asyncio.create_task(
-            self._refill_prepared_buy_order(key, pool_key, market, size),
-            name=f"polymarket-buy-order-refill-{market.slug}",
-        )
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
-
-    async def _refill_prepared_buy_order(
-        self,
-        key: tuple[str, str, str],
-        pool_key: tuple[str, str, str, str],
-        market: Market,
-        size: str,
-    ) -> None:
-        trace_token = _ACTIVE_ORDER_TRACE.set(None)
-        try:
-            # Let the just-submitted POST leave the event loop's hot path first.
-            await asyncio.sleep(1.0)
-            if self.client is None or market.end_ns <= time.time_ns():
-                return
-            signed_order = await self.client.create_limit_order(
-                asset_id=key[0], side="BUY", price=key[2], size=size, post_only=False,
-            )
-            if self.client is not None and market.end_ns > time.time_ns():
-                self._prepared_buy_orders.setdefault(key, (signed_order, market.end_ns, pool_key))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning(
-                "LIVE_BUY_ORDER_PRESIGN_REFILL_FAILED market=%s error_type=%s",
-                market.slug,
-                type(exc).__name__,
-            )
-        finally:
-            self._prepared_buy_refills_inflight.discard(key)
-            _ACTIVE_ORDER_TRACE.reset(trace_token)
-
     async def prepare_sell_order_pool(
         self,
         market: Market,
@@ -938,7 +1538,7 @@ class PolymarketLiveExecutor:
         tick_size: Decimal | str,
     ) -> dict[str, Any]:
         """Pre-sign a one-use SELL FAK for this exact position size and floor price."""
-        if self.client is None:
+        if not self._is_connected():
             raise RuntimeError("Polymarket account is not connected")
         self._prune_expired_prepared_sell_orders()
         size = f"{shares:.6f}"
@@ -948,7 +1548,7 @@ class PolymarketLiveExecutor:
             raise ValueError("SELL FAK limit price must be between 0 and 1")
         if not tick.is_finite() or tick <= 0 or tick >= 1 or price % tick != 0:
             raise ValueError("SELL FAK limit price must conform to the current tick size")
-        verified = self._verified_markets.get(market.condition_id.lower())
+        verified = self._get_verified_market(market.condition_id)
         if verified is None or str(asset_id) not in verified[0] | verified[1]:
             raise ValueError("market condition and outcome asset must be account-verified before presigning")
         key = self._prepared_sell_order_key(asset_id, size, price, tick)
@@ -960,12 +1560,20 @@ class PolymarketLiveExecutor:
         started_ns = time.perf_counter_ns()
         trace_token = _ACTIVE_ORDER_TRACE.set(None)
         try:
-            signed_order = await self.client.create_limit_order(
-                asset_id=str(asset_id), side="SELL", price=format(price, "f"),
-                size=size, post_only=False,
-            )
+            if self._rust_order_gateway is not None:
+                signed_order = await self._rust_order_gateway.prepare_limit(
+                    asset_id=str(asset_id), side="SELL", price=format(price, "f"),
+                    size=size, order_type="FAK", tick_size=format(tick, "f"),
+                    post_only=False, expires_epoch=market.end_ns / 1_000_000_000.0,
+                )
+            else:
+                signed_order = await self.client.create_limit_order(
+                    asset_id=str(asset_id), side="SELL", price=format(price, "f"),
+                    size=size, post_only=False,
+                )
             self._prepared_sell_orders[key] = (
-                replace(signed_order, order_type="FAK"), market.end_ns,
+                signed_order if isinstance(signed_order, PreparedRustOrder)
+                else replace(signed_order, order_type="FAK"), market.end_ns,
             )
             return {
                 "status": "ready", "prepared_orders": 1,
@@ -1012,8 +1620,8 @@ class PolymarketLiveExecutor:
         tick_size: Decimal | str,
         offset_ticks: int = 3,
     ) -> dict[str, Any]:
-        """Pre-sign BUY GTC limit orders for each possible ask-derived limit price."""
-        if self.client is None:
+        """Configure quote-driven signing; no market-wide price grid is pre-signed."""
+        if not self._is_connected():
             raise RuntimeError("Polymarket account is not connected")
         self._prune_expired_prepared_buy_orders()
         size = f"{shares:.6f}"
@@ -1025,82 +1633,85 @@ class PolymarketLiveExecutor:
         pool_key = (
             market.condition_id.lower(), size, format(tick, "f"), str(offset_ticks)
         )
-        if pool_key in self._prepared_buy_pool_ready:
-            return {
-                "status": "already_ready",
-                "prepared_orders": 0,
-                "tick_size": format(tick, "f"),
-                "offset_ticks": offset_ticks,
-            }
-        if pool_key in self._prepared_buy_pool_preparing:
-            return {
-                "status": "already_preparing",
-                "prepared_orders": 0,
-                "tick_size": format(tick, "f"),
-                "offset_ticks": offset_ticks,
-            }
-
-        verified = self._verified_markets.get(market.condition_id.lower())
+        verified = self._get_verified_market(market.condition_id)
         if (
             verified is None
             or str(market.up_asset_id) not in verified[0]
             or str(market.down_asset_id) not in verified[1]
         ):
             raise ValueError("market condition and outcome assets must be account-verified before presigning")
-        self._prepared_buy_pool_preparing.add(pool_key)
         self._prepared_buy_pool_specs[pool_key] = (market, size, tick, offset_ticks)
-        started_ns = time.perf_counter_ns()
-        prepared_count = 0
-        try:
-            max_price_level = int((Decimal("1") - tick) // tick)
-            if max_price_level <= offset_ticks:
-                raise ValueError("tick size and offset leave no legal BUY limit price")
-            max_price_levels = sorted({
-                tick * (ask_level + offset_ticks)
-                for ask_level in range(1, max_price_level - offset_ticks + 1)
-            })
-            candidate_count = len(max_price_levels) * 2
-            if candidate_count > self._MAX_PREPARED_BUY_ORDERS_PER_MARKET:
-                self._prepared_buy_pool_ready.add(pool_key)
-                return {
-                    "status": "skipped_candidate_limit",
-                    "prepared_orders": 0,
-                    "candidate_orders": candidate_count,
-                    "candidate_limit": self._MAX_PREPARED_BUY_ORDERS_PER_MARKET,
-                    "tick_size": format(tick, "f"),
-                    "offset_ticks": offset_ticks,
-                    "prepare_elapsed_ms": (time.perf_counter_ns() - started_ns) / 1_000_000.0,
-                }
+        self._prepared_buy_pool_ready.add(pool_key)
+        return {
+            "status": "quote_driven",
+            "prepared_orders": 0,
+            "candidate_orders": "only current UP/DOWN best-ask-derived prices",
+            "handle_ttl_seconds": self._EXACT_BUY_PRESIGN_TTL_SECONDS,
+            "tick_size": format(tick, "f"),
+            "offset_ticks": offset_ticks,
+        }
 
-            assets = (str(market.up_asset_id), str(market.down_asset_id))
-            for asset_id in assets:
-                for price in max_price_levels:
-                    if self.client is None or market.end_ns <= time.time_ns():
-                        break
-                    price_text = format(price, "f")
-                    key = self._prepared_buy_order_key(asset_id, size, price_text)
-                    if key in self._prepared_buy_orders:
-                        continue
-                    signed_order = await self.client.create_limit_order(
-                        asset_id=asset_id, side="BUY", price=price_text, size=size, post_only=False,
-                    )
-                    self._prepared_buy_orders[key] = (signed_order, market.end_ns, pool_key)
-                    prepared_count += 1
-                    if prepared_count % self._PREPARED_BUY_ORDER_YIELD_EVERY == 0:
-                        await asyncio.sleep(0)
-            self._prepared_buy_pool_ready.add(pool_key)
+    async def prepare_exact_buy_order(
+        self, *, market: Market, asset_id: str, shares: float,
+        best_ask: float, tick_size: Decimal | str, offset_ticks: int,
+    ) -> dict[str, Any]:
+        """Sign only the exact current quote-derived GTC candidate, with a short local TTL."""
+        if not self._is_connected() or market.end_ns <= time.time_ns():
+            return {"status": "unavailable"}
+        tick, ask = Decimal(str(tick_size)), Decimal(str(best_ask))
+        if (
+            not math.isfinite(float(shares)) or shares <= 0 or offset_ticks < 1
+            or not tick.is_finite() or tick <= 0
+            or not ask.is_finite() or ask <= 0
+        ):
+            return {"status": "invalid_quote"}
+        ask_level = (ask / tick).to_integral_value(rounding=ROUND_UP)
+        price = tick * (ask_level + int(offset_ticks))
+        if price >= Decimal("1"):
+            return {"status": "price_out_of_range"}
+        size = f"{shares:.6f}"
+        price_text = format(price, "f")
+        key = self._prepared_buy_order_key(asset_id, size, price)
+        now_ns = time.time_ns()
+        self._prune_expired_prepared_buy_orders()
+        cached = self._prepared_buy_orders.get(key)
+        if cached is not None and cached[1] > now_ns:
+            return {"status": "already_ready", "price": price_text}
+        if key in self._prepared_buy_refills_inflight:
+            return {"status": "already_preparing", "price": price_text}
+        if len(self._prepared_buy_refills_inflight) >= 4:
+            return {"status": "signing_capacity_busy"}
+        self._prepared_buy_refills_inflight.add(key)
+        started_ns = time.perf_counter_ns()
+        try:
+            ttl = self._EXACT_BUY_PRESIGN_TTL_SECONDS
+            if self._rust_order_gateway is not None:
+                signed_order = await self._rust_order_gateway.prepare_limit(
+                    asset_id=str(asset_id), side="BUY", price=price_text,
+                    size=size, order_type="GTC", tick_size=format(tick, "f"),
+                    post_only=False, expires_epoch=market.end_ns / 1_000_000_000.0,
+                    handle_ttl_seconds=ttl,
+                )
+            else:
+                assert self.client is not None
+                signed_order = await self.client.create_limit_order(
+                    asset_id=str(asset_id), side="BUY", price=price_text,
+                    size=size, post_only=False,
+                )
+            expires_ns = min(market.end_ns, now_ns + int(ttl * 1_000_000_000))
+            self._prepared_buy_orders[key] = (
+                signed_order, expires_ns,
+                (market.condition_id or "", size, format(tick, "f"), str(offset_ticks)),
+            )
+            while len(self._prepared_buy_orders) > self._MAX_EXACT_BUY_PRESIGNED_ORDERS:
+                self._prepared_buy_orders.pop(next(iter(self._prepared_buy_orders)))
             return {
-                "status": "ready",
-                "prepared_orders": prepared_count,
-                "max_price_levels_per_asset": len(max_price_levels),
-                "tick_size": format(tick, "f"),
-                "offset_ticks": offset_ticks,
-                "minimum_limit_price": format(min(max_price_levels), "f"),
-                "maximum_limit_price": format(max_price_levels[-1], "f"),
+                "status": "ready", "price": price_text,
+                "handle_ttl_seconds": ttl,
                 "prepare_elapsed_ms": (time.perf_counter_ns() - started_ns) / 1_000_000.0,
             }
         finally:
-            self._prepared_buy_pool_preparing.discard(pool_key)
+            self._prepared_buy_refills_inflight.discard(key)
 
     def _prune_expired_prepared_buy_orders(self) -> None:
         now_ns = time.time_ns()
@@ -1116,6 +1727,19 @@ class PolymarketLiveExecutor:
             self._prepared_buy_pool_specs.pop(key, None)
             self._prepared_buy_pool_ready.discard(key)
         self._prune_expired_prepared_sell_orders()
+
+    def verified_tick_size(self, condition_id: str) -> Decimal | None:
+        verified = self._get_verified_market(condition_id)
+        return None if verified is None else verified[2]
+
+    def _get_verified_market(
+        self, condition_id: str,
+    ) -> tuple[set[str], set[str], Decimal] | None:
+        key = str(condition_id).lower()
+        verified = self._verified_markets.get(key)
+        if verified is not None:
+            self._verified_markets.move_to_end(key)
+        return verified
 
     @staticmethod
     def _capture_http_request(service: str, request: Any) -> None:
@@ -1443,9 +2067,14 @@ class PolymarketLiveExecutor:
         self._prepared_buy_orders.clear()
         self._prepared_buy_pool_specs.clear()
         self._prepared_buy_pool_ready.clear()
-        self._prepared_buy_pool_preparing.clear()
         self._prepared_buy_refills_inflight.clear()
         self._prepared_sell_orders.clear()
+        rust_gateway, self._rust_order_gateway = self._rust_order_gateway, None
+        if rust_gateway is not None:
+            try:
+                await rust_gateway.close()
+            except Exception as exc:
+                logger.warning("RUST_CLOB_GATEWAY_CLOSE_FAILED error_type=%s", type(exc).__name__)
         context = self._client_context
         self.client = None
         self._client_context = None
@@ -1467,7 +2096,6 @@ class PolymarketLiveExecutor:
         order, expires_ns, pool_key = cached
         if expires_ns <= time.time_ns():
             return None
-        self._schedule_prepared_buy_order_refill(key, pool_key)
         return order
 
     @staticmethod
@@ -1480,9 +2108,13 @@ class PolymarketLiveExecutor:
 
     async def get_collateral_balance(self) -> Decimal:
         """Read the authenticated CLOB collateral balance, converted from 6-decimal base units."""
-        if self.client is None:
+        if not self._is_connected():
             raise RuntimeError("Polymarket account is not connected")
-        result = await self.client.get_balance_allowance(asset_type="COLLATERAL")
+        if self._rust_order_gateway is not None:
+            result = await self._rust_order_gateway.get_balance_allowance()
+        else:
+            assert self.client is not None
+            result = await self.client.get_balance_allowance(asset_type="COLLATERAL")
         raw_balance = _field(result, "balance")
         if isinstance(raw_balance, bool) or raw_balance is None:
             raise ValueError("Polymarket collateral balance response is missing")
@@ -1499,51 +2131,89 @@ class PolymarketLiveExecutor:
         return base_units / Decimal("1000000")
 
     async def verify_market(self, market: Market) -> Decimal:
-        if self.client is None:
+        if not self._is_connected():
             raise RuntimeError("Polymarket account is not connected")
-        cached = self._verified_markets.get(market.condition_id.lower())
+        condition_key = market.condition_id.lower()
+        cached = self._get_verified_market(condition_key)
         if cached is not None:
             if str(market.up_asset_id) in cached[0] and str(market.down_asset_id) in cached[1]:
                 return cached[2]
-            self._verified_markets.pop(market.condition_id.lower(), None)
+            self._verified_markets.pop(condition_key, None)
 
-        markets = [
-            item
-            async for item in self.client.list_markets(condition_ids=market.condition_id).iter_items()
-        ]
-        matches = [
-            item
-            for item in markets
-            if str(_field(item, "condition_id", "conditionId", default="")).lower()
-            == market.condition_id.lower()
-        ]
-        if len(matches) != 1:
-            raise ValueError(
-                f"account market lookup returned {len(matches)} exact matches for {market.condition_id}"
-            )
-        sdk_market = matches[0]
-        outcomes = _field(sdk_market, "outcomes")
-        yes_ids = self._outcome_ids(_field(outcomes, "yes"))
-        no_ids = self._outcome_ids(_field(outcomes, "no"))
-        if str(market.up_asset_id) not in yes_ids or str(market.down_asset_id) not in no_ids:
-            raise ValueError(
-                f"Gamma and authenticated CLOB market disagree for {market.condition_id}"
-            )
-        trading = _field(sdk_market, "trading")
-        raw_tick_size = _field(trading, "minimum_tick_size", "minimumTickSize")
+        if self._rust_order_gateway is not None:
+            sdk_market = await self._rust_order_gateway.get_market(str(market.condition_id))
+            if str(_field(sdk_market, "condition_id", default="") or "").lower() != market.condition_id.lower():
+                raise ValueError("authenticated CLOB market condition does not match requested condition")
+            token_rows = _field(sdk_market, "tokens", default=()) or ()
+            up_ids = set()
+            down_ids = set()
+            for token in token_rows:
+                token_id = str(_field(token, "token_id", "tokenId", default="") or "")
+                outcome = str(_field(token, "outcome", default="") or "").strip().casefold()
+                if outcome in {"up", "yes"}:
+                    up_ids.add(token_id)
+                elif outcome in {"down", "no"}:
+                    down_ids.add(token_id)
+            if str(market.up_asset_id) not in up_ids or str(market.down_asset_id) not in down_ids:
+                raise ValueError("Gamma and authenticated CLOB outcome tokens disagree")
+            yes_ids, no_ids = up_ids, down_ids
+            raw_tick_size = _field(sdk_market, "minimum_tick_size", "minimumTickSize")
+        else:
+            assert self.client is not None
+            markets = [
+                item
+                async for item in self.client.list_markets(condition_ids=market.condition_id).iter_items()
+            ]
+            matches = [
+                item for item in markets
+                if str(_field(item, "condition_id", "conditionId", default="")).lower()
+                == market.condition_id.lower()
+            ]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"account market lookup returned {len(matches)} exact matches for {market.condition_id}"
+                )
+            sdk_market = matches[0]
+            outcomes = _field(sdk_market, "outcomes")
+            yes_ids = self._outcome_ids(_field(outcomes, "yes"))
+            no_ids = self._outcome_ids(_field(outcomes, "no"))
+            if str(market.up_asset_id) not in yes_ids or str(market.down_asset_id) not in no_ids:
+                raise ValueError(
+                    f"Gamma and authenticated CLOB market disagree for {market.condition_id}"
+                )
+            trading = _field(sdk_market, "trading")
+            raw_tick_size = _field(trading, "minimum_tick_size", "minimumTickSize")
         try:
             tick_size = Decimal(str(raw_tick_size))
         except (InvalidOperation, TypeError, ValueError) as exc:
             raise ValueError("authenticated CLOB market has no valid minimum tick size") from exc
         if not tick_size.is_finite() or tick_size <= 0:
             raise ValueError("authenticated CLOB market has no valid minimum tick size")
-        self._verified_markets[market.condition_id.lower()] = (yes_ids, no_ids, tick_size)
+        self._verified_markets[condition_key] = (yes_ids, no_ids, tick_size)
+        self._verified_markets.move_to_end(condition_key)
+        while len(self._verified_markets) > self._VERIFIED_MARKET_CACHE_LIMIT:
+            self._verified_markets.popitem(last=False)
         return tick_size
 
     async def prewarm_order_metadata(self, market: Market) -> dict[str, Any]:
         """Populate the SDK's order metadata cache before a market can signal."""
-        if self.client is None:
+        if not self._is_connected():
             raise RuntimeError("Polymarket account is not connected")
+        verified = self._get_verified_market(market.condition_id)
+        if (
+            verified is None
+            or str(market.up_asset_id) not in verified[0]
+            or str(market.down_asset_id) not in verified[1]
+        ):
+            raise ValueError("market condition and outcome assets must be account-verified before prewarm")
+        if self._rust_order_gateway is not None:
+            return {
+                "status": "rust_gateway_market_cache_ready",
+                "condition_id": market.condition_id,
+                "tick_size": str(verified[2]),
+                "token_ids": [str(market.up_asset_id), str(market.down_asset_id)],
+                "order_metadata_warmed_by_exact_quote_presigning": True,
+            }
         context = getattr(self.client, "_ctx", None)
         cache = getattr(context, "order_metadata", None)
         condition_cache = getattr(cache, "_conditions", None)
@@ -1552,7 +2222,7 @@ class PolymarketLiveExecutor:
         if context is None or not callable(cache_condition) or not callable(resolve_market):
             raise RuntimeError("Polymarket SDK order metadata cache is unavailable")
 
-        verified = self._verified_markets.get(market.condition_id.lower())
+        verified = self._get_verified_market(market.condition_id)
         if (
             verified is None
             or str(market.up_asset_id) not in verified[0]
@@ -1618,7 +2288,7 @@ class PolymarketLiveExecutor:
         timing_context: dict[str, Any] | None = None,
     ) -> tuple[bool, str | None, dict[str, Any]]:
         """Post a pre-signed or locally signed BUY GTC limit order."""
-        if self.client is None:
+        if not self._is_connected():
             raise RuntimeError("Polymarket account is not connected")
         price = Decimal(str(limit_price))
         tick = Decimal(str(tick_size))
@@ -1641,22 +2311,46 @@ class PolymarketLiveExecutor:
         try:
             signed_order = self._take_prepared_buy_order(asset_id, size_text, price)
             if signed_order is not None:
-                source = "pre_signed_gtc_buy_pool"
-            else:
-                signed_order = await self.client.create_limit_order(
-                    asset_id=asset_id,
-                    side="BUY",
-                    price=format(price, "f"),
-                    size=size_text,
-                    post_only=False,
+                source = (
+                    "rust_pre_signed_gtc_buy_pool"
+                    if isinstance(signed_order, PreparedRustOrder)
+                    else "pre_signed_gtc_buy_pool"
                 )
-                source = "on_demand_gtc_limit_sign"
-            signed_order_type = str(_field(signed_order, "order_type", default="")).upper()
-            signed_post_only = bool(_field(signed_order, "post_only", default=False))
+            else:
+                if self._rust_order_gateway is not None:
+                    signed_order = await self._rust_order_gateway.prepare_limit(
+                        asset_id=asset_id, side="BUY", price=format(price, "f"),
+                        size=size_text, order_type="GTC", tick_size=format(tick, "f"),
+                        post_only=False,
+                    )
+                    source = "rust_on_demand_gtc_limit_sign"
+                else:
+                    signed_order = await self.client.create_limit_order(
+                        asset_id=asset_id,
+                        side="BUY",
+                        price=format(price, "f"),
+                        size=size_text,
+                        post_only=False,
+                    )
+                    source = "on_demand_gtc_limit_sign"
+            is_rust_order = isinstance(signed_order, PreparedRustOrder)
+            signed_order_type = (
+                "GTC" if is_rust_order
+                else str(_field(signed_order, "order_type", default="")).upper()
+            )
+            signed_post_only = (
+                False if is_rust_order
+                else bool(_field(signed_order, "post_only", default=False))
+            )
             if signed_order_type != "GTC" or signed_post_only:
                 raise ValueError("prepared BUY order must be GTC with post_only=False")
             trace["order_prepare_source"] = source
-            signed_details = _signed_order_diagnostics(signed_order, "BUY")
+            if is_rust_order and timing_context is not None:
+                timing_context["order_engine"] = "rust"
+            signed_details = (
+                dict(signed_order.signed_details) if is_rust_order
+                else _signed_order_diagnostics(signed_order, "BUY")
+            )
             signed_details.update({
                 "sdk_order_type": signed_order_type,
                 "sdk_post_only": signed_post_only,
@@ -1702,6 +2396,7 @@ class PolymarketLiveExecutor:
                 time.perf_counter_ns() - post_started_ns
             ) / 1_000_000.0
             self._export_order_timing(trace)
+            self._record_rust_post_timing(response, trace, timing_context)
         except asyncio.CancelledError:
             if "post_started_ns" in locals():
                 trace["sdk_post_order_call_ms"] = (
@@ -1716,40 +2411,61 @@ class PolymarketLiveExecutor:
                 trace["sdk_post_order_call_ms"] = (
                     time.perf_counter_ns() - post_started_ns
                 ) / 1_000_000.0
+            self._record_rust_post_failure(exc, timing_context)
             self._finish_incomplete_http_attempts(trace)
             self._export_order_timing(trace)
             _ACTIVE_ORDER_TRACE.reset(token)
             details = _request_rejection_diagnostics(exc)
             details.update(signed_details)
+            definitive_rejection = _is_definitive_client_rejection(exc)
             details.update({
                 "sdk_order_stage": "post_order",
-                "outcome_unknown": True,
+                "outcome_unknown": not definitive_rejection,
                 "live_order_timing": dict(timing_context or {}),
             })
+            if definitive_rejection:
+                details["sdk_rejection_kind"] = _post_rejection_kind(
+                    details.get("sdk_error_message"), details.get("sdk_status"),
+                )
+                logger.warning(
+                    "LIVE_CLOB_GTC_BUY_REJECTED status=%s; no order was accepted",
+                    details.get("sdk_status"),
+                )
+                return False, None, details
             raise LiveOrderUnknown(
                 f"BUY GTC POST outcome is unknown ({type(exc).__name__})",
                 diagnostic_fields=details,
             ) from exc
 
-        order_id = _field(response, "order_id", "orderId", "id")
+        order_id = _field(response, "order_id", "orderID", "orderId", "id") or None
         status = _event_status(_field(response, "status", default="unknown")) or "unknown"
-        accepted = bool(_field(response, "ok", "success", default=False)) or order_id is not None
+        success = _field(response, "ok", "success")
+        message = _field(response, "message", "error_msg", "errorMsg", "error")
+        accepted = success is True or (success is None and order_id is not None)
+        post_fill = _post_fill(response, "BUY", requested_qty, self.fee_rate) if accepted else None
         returned_trade_ids = [
-            str(item) for item in (_field(response, "trade_ids", "tradeIds", default=()) or ())
+            str(item) for item in (_field(response, "trade_ids", "tradeIDs", "tradeIds", default=()) or ())
         ]
         details = {
             "order_id": None if order_id is None else str(order_id),
             "order_status": status,
             "trade_ids": returned_trade_ids,
             "matched_without_trade_ids": status in {"matched", "filled"} and not returned_trade_ids,
+            **_post_amount_diagnostics(response),
             "user_ws_connected_at_response": self._user_stream_connected,
             "rejection_code": _field(response, "code"),
-            "rejection_message": _field(response, "message", "error_msg", "errorMsg"),
+            "rejection_message": _safe_diagnostic_text(message) if message else None,
+            "post_fill": None if post_fill is None else {
+                "filled": post_fill.filled_qty, "notional": post_fill.notional,
+                "fee": post_fill.fee, "epoch": post_fill.filled_at_epoch,
+            },
             "outcome_unknown": False,
             **signed_details,
             "live_order_timing": dict(timing_context or {}),
         }
-        if accepted and order_id is not None:
+        if accepted and order_id is not None and (
+            post_fill is None or post_fill.filled_qty < requested_qty
+        ):
             oid = str(order_id)
             self._tracked_gtc_orders[oid] = {
                 "asset_id": str(asset_id), "condition_id": str(condition_id),
@@ -1757,9 +2473,10 @@ class PolymarketLiveExecutor:
             }
             self._tracked_gtc_orders.move_to_end(oid)
         _ACTIVE_ORDER_TRACE.reset(token)
-        if not accepted:
+        if not accepted and success is False and not order_id:
+            details["sdk_rejection_kind"] = _post_rejection_kind(message)
             return False, None, details
-        if order_id is None:
+        if not accepted or order_id is None:
             details["outcome_unknown"] = True
             raise LiveOrderUnknown(
                 "accepted BUY GTC response omitted its order ID",
@@ -1771,10 +2488,11 @@ class PolymarketLiveExecutor:
         self, *, order_id: str, asset_id: str, condition_id: str,
         requested_qty: float, wait_seconds: float,
         post_order_status: str | None = None,
+        post_fill: dict[str, Any] | None = None,
         progress_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
     ) -> tuple[Fill | None, dict[str, Any]]:
         """Use User WS for timely state and REST trades to reconcile every GTC fill."""
-        if self.client is None:
+        if not self._is_connected():
             raise LiveOrderUnknown("Polymarket account is not connected during GTC reconciliation")
 
         def report(step: str, outcome: str, **details: Any) -> None:
@@ -1860,12 +2578,12 @@ class PolymarketLiveExecutor:
         ws_trade_qty = sum((
             item["size"]
             for item in self._user_trade_rows.get(order_id, {}).values()
-            if item.get("source") == "USER_WS"
+            if str(item.get("source") or "").upper().endswith("USER_WS")
             and str(item.get("status", "")).upper() != "FAILED"
         ), Decimal("0"))
         ws_trade_count = sum(
             1 for item in self._user_trade_rows.get(order_id, {}).values()
-            if item.get("source") == "USER_WS"
+            if str(item.get("source") or "").upper().endswith("USER_WS")
         )
         report("user_ws_wait", "completed", **wait_details,
                order_status=ws_status or None,
@@ -1878,7 +2596,8 @@ class PolymarketLiveExecutor:
             ws_status in {"matched", "filled"}
             or ws_qty >= Decimal(str(requested_qty)) - Decimal("0.0001")
         )
-        matched_hint = full_seen or post_status in {"matched", "filled"}
+        post_qty = Decimal(str((post_fill or {}).get("filled", 0)))
+        matched_hint = full_seen if not post_qty else post_qty >= Decimal(str(requested_qty))
         cancellation_confirmed = False
         cancel_error = None
         not_canceled: Any = {}
@@ -1893,7 +2612,7 @@ class PolymarketLiveExecutor:
                 if cancel_future is not None:
                     cancel_call = lambda: asyncio.shield(asyncio.wrap_future(cancel_future))
                 else:
-                    cancel_call = lambda: self.client.cancel_order(order_id=order_id)
+                    cancel_call = lambda: self._cancel_live_order(order_id)
                 response = await timed_call(
                     "cancel_order", 1, cancel_call,
                 )
@@ -1925,7 +2644,7 @@ class PolymarketLiveExecutor:
             try:
                 order_state = await timed_call(
                     "get_order", attempt,
-                    lambda: self.client.get_order(order_id=order_id),
+                    lambda: self._get_order_state(order_id),
                 )
                 order_error = None
                 observed_status = _event_status(_field(order_state, "status", default=""))
@@ -1937,7 +2656,7 @@ class PolymarketLiveExecutor:
                 if attempt < 3:
                     response = await timed_call(
                         "cancel_order", attempt + 1,
-                        lambda: self.client.cancel_order(order_id=order_id),
+                        lambda: self._cancel_live_order(order_id),
                     )
                     canceled = _field(response, "canceled", default=()) or ()
                     this_cancel_confirmed = order_id in {str(x) for x in canceled}
@@ -1964,12 +2683,12 @@ class PolymarketLiveExecutor:
             rest_qty = Decimal("-1")
 
         # Always query account trades, including when get_order parsing failed.
-        rows: dict[str, tuple[str, Decimal, Decimal, str]] = {}
+        rows: dict[str, tuple[str, Decimal, Decimal, str, float | None]] = {}
         rest_rows_found = False
         trade_error = None
         delays = (0.15, 0.25, 0.4, 0.65, 1.0, 1.0)
         for attempt in range(1, len(delays) + 2):
-            if self.client is not None:
+            if self._is_connected():
                 try:
                     current = await timed_call(
                         "account_trades", attempt,
@@ -1979,8 +2698,10 @@ class PolymarketLiveExecutor:
                     )
                     rest_rows_found = rest_rows_found or bool(current)
                     rows.update(current)
-                    for tid, qty, price, status in current.values():
-                        self._remember_user_trade(order_id, tid, qty, price, status, "REST")
+                    for tid, qty, price, status, matched_at in current.values():
+                        self._remember_user_trade(
+                            order_id, tid, qty, price, status, "REST", matched_at,
+                        )
                     report(
                         "account_trades", "observed", attempt=attempt,
                         row_count=len(current),
@@ -2026,9 +2747,9 @@ class PolymarketLiveExecutor:
         latest_ws = dict(self._user_order_states.get(order_id, {}))
         latest_ws_status = _event_status(latest_ws.get("user_ws_status", ""))
         status = (
-            rest_status if rest_status in terminal
-            else latest_ws_status if latest_ws_status in terminal
-            else post_status if post_status in terminal
+            latest_ws_status if latest_ws_status in terminal
+            else rest_status if rest_status in terminal
+            else post_status if post_status in terminal and not post_qty
             else ""
         )
         confirmed_trade_qty = sum(
@@ -2046,6 +2767,10 @@ class PolymarketLiveExecutor:
         if (rest_status and rest_status not in terminal
                 and not inferred_terminal_from_trades and not cancellation_confirmed):
             status = ""
+        if status and post_qty and not cancellation_confirmed and status not in {
+            "canceled", "cancelled", "expired"
+        } and total < Decimal(str(requested_qty)):
+            status = ""
         if not status:
             raise LiveOrderUnknown(
                 f"BUY GTC order did not reach a confirmed terminal state order_id={order_id}",
@@ -2060,6 +2785,19 @@ class PolymarketLiveExecutor:
                     "cancellation_confirmed": cancellation_confirmed, "not_canceled": not_canceled,
                 },
             )
+        if post_fill and total <= post_qty + Decimal("0.000001"):
+            value = float(post_fill["notional"])
+            qty = float(post_qty)
+            return Fill(
+                requested_qty=requested_qty, filled_qty=qty, notional=value,
+                fee=float(post_fill["fee"]), vwap=value / qty, levels=(),
+                filled_at_epoch=post_fill["epoch"],
+            ), {"order_id": order_id, "order_status": status, "fill_source": "POST_RESPONSE",
+                "fallback_trade_quantity": str(total),
+                "fallback_trade_notional": str(sum((row[1] * row[2] for row in rows.values()), Decimal(0))),
+                "cancellation_confirmed": cancellation_confirmed,
+                "cancel_error": cancel_error, "order_query_error": order_error,
+                "trade_query_error": trade_error}
         hints = [q for q in (rest_qty, ws_qty) if q >= 0]
         if inferred_terminal_from_trades or cancellation_confirmed:
             hints.append(total)
@@ -2081,7 +2819,7 @@ class PolymarketLiveExecutor:
                           "trade_query_error": trade_error,
                           "cancellation_confirmed": cancellation_confirmed,
                           "user_ws_used": bool(latest_ws_status or latest_ws.get("user_ws_size_matched") is not None
-                                               or any(item.get("source") == "USER_WS"
+                                               or any(str(item.get("source") or "").upper().endswith("USER_WS")
                                                       for item in self._user_trade_rows.get(order_id, {}).values())),
                           "trade_ids_empty": True}
         if abs(total - matched) > Decimal("0.0001"):
@@ -2092,7 +2830,8 @@ class PolymarketLiveExecutor:
                                    "trade_size_matched": format(total, "f"),
                                    "trade_query_error": trade_error},
             )
-        notional = sum((qty * px for _, qty, px, _ in rows.values()), Decimal("0"))
+        notional = sum((qty * px for _, qty, px, _, _ in rows.values()), Decimal("0"))
+        fill_epoch_values = [row[4] for row in rows.values() if row[4] is not None]
         filled = float(total)
         value = float(notional)
         vwap = value / filled
@@ -2102,7 +2841,9 @@ class PolymarketLiveExecutor:
             requested_qty=requested_qty, filled_qty=filled, notional=value,
             fee=filled * self.fee_rate * vwap * (1.0 - vwap), vwap=vwap,
             levels=tuple({"price": float(px), "available_size": float(qty), "filled_size": float(qty)}
-                         for _, qty, px, _ in rows.values()),
+                         for _, qty, px, _, _ in rows.values()),
+            # The hold timer for a position starts at its first partial fill.
+            filled_at_epoch=min(fill_epoch_values) if fill_epoch_values else None,
         )
         self._tracked_gtc_orders.pop(order_id, None)
         return fill, {"order_id": order_id, "order_status": status,
@@ -2113,7 +2854,7 @@ class PolymarketLiveExecutor:
                       "trade_query_error": trade_error,
                       "cancellation_confirmed": cancellation_confirmed,
                       "user_ws_used": bool(latest_ws_status or latest_ws.get("user_ws_size_matched") is not None
-                                           or any(item.get("source") == "USER_WS"
+                                           or any(str(item.get("source") or "").upper().endswith("USER_WS")
                                                   for item in self._user_trade_rows.get(order_id, {}).values())),
                       "order_status_inferred_from_confirmed_trades": inferred_terminal_from_trades,
                       "fill_source": "REST_ACCOUNT_TRADES" if rest_rows_found else "USER_WS_CONFIRMED_TRADE"}
@@ -2129,7 +2870,7 @@ class PolymarketLiveExecutor:
         requires an explicitly terminal, zero-matched order; positive fills must
         agree with the order's matched-size hint or be confirmed by trade state.
         """
-        if self.client is None:
+        if not self._is_connected():
             raise LiveOrderUnknown(
                 "Polymarket account is not connected during FAK reconciliation",
                 diagnostic_fields={"order_id": order_id},
@@ -2183,7 +2924,7 @@ class PolymarketLiveExecutor:
         order_error = None
         try:
             order_state = await bounded(
-                "get_order", lambda: self.client.get_order(order_id=order_id),
+                "get_order", lambda: self._get_order_state(order_id),
             )
         except asyncio.CancelledError:
             raise
@@ -2193,7 +2934,7 @@ class PolymarketLiveExecutor:
         rest_status = _event_status(_field(order_state, "status", default=""))
         if rest_status in {"live", "open", "unmatched", "delayed"}:
             try:
-                await bounded("cancel_order", lambda: self.client.cancel_order(order_id=order_id))
+                await bounded("cancel_order", lambda: self._cancel_live_order(order_id))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -2202,7 +2943,7 @@ class PolymarketLiveExecutor:
                 try:
                     order_state = await bounded(
                         "get_order_after_cancel",
-                        lambda: self.client.get_order(order_id=order_id),
+                        lambda: self._get_order_state(order_id),
                     )
                     rest_status = _event_status(_field(order_state, "status", default=""))
                 except asyncio.CancelledError:
@@ -2221,8 +2962,10 @@ class PolymarketLiveExecutor:
         except Exception as exc:
             rows = {}
             trade_error = f"{type(exc).__name__}: {_safe_diagnostic_text(exc)}"
-        for trade_id, qty, price, status in rows.values():
-            self._remember_user_trade(order_id, trade_id, qty, price, status, "REST")
+        for trade_id, qty, price, status, matched_at in rows.values():
+            self._remember_user_trade(
+                order_id, trade_id, qty, price, status, "REST", matched_at,
+            )
         cached_trades = self._cached_user_trades(order_id)
         cached_trades.update(rows)
         rows = cached_trades
@@ -2282,7 +3025,8 @@ class PolymarketLiveExecutor:
                         "FAK account trades exceed the requested quantity",
                         diagnostic_fields=details,
                     )
-                notional = sum((qty * px for _, qty, px, _ in rows.values()), Decimal("0"))
+                notional = sum((qty * px for _, qty, px, _, _ in rows.values()), Decimal("0"))
+                fill_epoch_values = [row[4] for row in rows.values() if row[4] is not None]
                 filled = float(total)
                 value = float(notional)
                 vwap = value / filled
@@ -2297,8 +3041,9 @@ class PolymarketLiveExecutor:
                     notional=value, fee=fee, vwap=vwap,
                     levels=tuple(
                         {"price": float(px), "available_size": float(qty), "filled_size": float(qty)}
-                        for _, qty, px, _ in rows.values()
+                        for _, qty, px, _, _ in rows.values()
                     ),
+                    filled_at_epoch=min(fill_epoch_values) if fill_epoch_values else None,
                 )
                 return fill, {**details, "confirmed_zero_fill": False,
                               "fill_source": "REST_ACCOUNT_TRADES"}
@@ -2365,7 +3110,7 @@ class PolymarketLiveExecutor:
         on_order_signed: Callable[[dict[str, Any]], None] | None = None,
         timing_context: dict[str, Any] | None = None,
     ) -> tuple[bool, Fill | None, dict[str, Any]]:
-        if self.client is None:
+        if not self._is_connected():
             raise RuntimeError("Polymarket account is not connected")
         is_buy = side.upper() == "BUY"
         market_amount_decimal: Decimal | None = None
@@ -2405,14 +3150,17 @@ class PolymarketLiveExecutor:
             if is_buy:
                 size_text = f"{requested_qty:.6f}"
                 assert max_price_decimal is not None
-                fak_order = self._take_prepared_buy_order(
-                    asset_id, size_text, max_price_decimal,
-                )
-                if fak_order is not None:
-                    order_prepare_source = "pre_signed_market_buy_pool"
+                # The Rust path currently signs this path only as a limit FAK;
+                if self._rust_order_gateway is not None:
+                    fak_order = await self._rust_order_gateway.prepare_market_buy(
+                        asset_id=asset_id,
+                        amount_usdc=format(market_amount_decimal, "f"),
+                        max_price=format(max_price_decimal, "f"),
+                        tick_size=None if tick_size is None else str(tick_size),
+                    )
+                    order_prepare_source = "rust_protected_market_order_signed_on_demand"
                 else:
-                    # With max_price the SDK uses its prewarmed market metadata
-                    # and signs locally without fetching a fresh /book.
+                    # Do not reuse the BUY GTC pool for a FAK request.
                     fak_order = await self.client.create_market_order(
                         asset_id=asset_id,
                         side="BUY",
@@ -2428,17 +3176,31 @@ class PolymarketLiveExecutor:
                     None if tick_size is None else Decimal(str(tick_size)),
                 )
                 if fak_order is not None:
-                    order_prepare_source = "pre_signed_pool"
-                else:
-                    signed_order = await self.client.create_limit_order(
-                        asset_id=asset_id,
-                        side="SELL",
-                        price=format(limit_price_decimal, "f"),
-                        size=size_text,
-                        post_only=False,
+                    order_prepare_source = (
+                        "rust_pre_signed_sell_fak_pool"
+                        if isinstance(fak_order, PreparedRustOrder)
+                        else "pre_signed_pool"
                     )
-                    fak_order = replace(signed_order, order_type="FAK")
-                    order_prepare_source = "on_demand_sign"
+                else:
+                    if self._rust_order_gateway is not None:
+                        fak_order = await self._rust_order_gateway.prepare_limit(
+                            asset_id=asset_id, side="SELL",
+                            price=format(limit_price_decimal, "f"), size=size_text,
+                            order_type="FAK",
+                            tick_size=None if tick_size is None else str(tick_size),
+                            post_only=False,
+                        )
+                        order_prepare_source = "rust_on_demand_sell_fak_sign"
+                    else:
+                        signed_order = await self.client.create_limit_order(
+                            asset_id=asset_id,
+                            side="SELL",
+                            price=format(limit_price_decimal, "f"),
+                            size=size_text,
+                            post_only=False,
+                        )
+                        fak_order = replace(signed_order, order_type="FAK")
+                        order_prepare_source = "on_demand_sign"
             trace["order_prepare_source"] = order_prepare_source
             if timing_context is not None:
                 timing_context["order_prepare_source"] = order_prepare_source
@@ -2484,7 +3246,15 @@ class PolymarketLiveExecutor:
         self._export_order_timing(trace)
         self._export_metadata_timing(trace)
 
-        signed_details = _signed_order_diagnostics(fak_order, side)
+        is_rust_order = isinstance(fak_order, PreparedRustOrder)
+        signed_post_only = (
+            False if is_rust_order
+            else bool(_field(fak_order, "post_only", default=False))
+        )
+        signed_details = (
+            dict(fak_order.signed_details) if is_rust_order
+            else _signed_order_diagnostics(fak_order, side)
+        )
         signed_details.update(
             {
                 "sdk_order_type": "FAK",
@@ -2502,6 +3272,8 @@ class PolymarketLiveExecutor:
                 "sdk_order_prepare_source": trace.get("order_prepare_source", "on_demand_sign"),
             }
         )
+        if is_rust_order and timing_context is not None:
+            timing_context["order_engine"] = "rust"
         if signed_details.get("sdk_signed_share_qty") is not None:
             signed_details["sdk_requested_share_qty"] = format(
                 Decimal(f"{requested_qty:.6f}"), "f"
@@ -2530,6 +3302,7 @@ class PolymarketLiveExecutor:
                 time.perf_counter_ns() - post_order_started_ns
             ) / 1_000_000.0
             self._export_order_timing(trace)
+            self._record_rust_post_timing(response, trace, timing_context)
         except asyncio.CancelledError:
             if "post_order_started_ns" in locals():
                 trace["sdk_post_order_call_ms"] = (
@@ -2545,6 +3318,7 @@ class PolymarketLiveExecutor:
                 trace["sdk_post_order_call_ms"] = (
                     time.perf_counter_ns() - post_order_started_ns
                 ) / 1_000_000.0
+            self._record_rust_post_failure(exc, timing_context)
             self._finish_incomplete_http_attempts(trace)
             self._export_order_timing(trace)
             self._export_metadata_timing(trace)
@@ -2577,6 +3351,13 @@ class PolymarketLiveExecutor:
                     f"{side} FAK was explicitly rejected without a match",
                     diagnostic_fields=diagnostics,
                 ) from exc
+            if _is_definitive_client_rejection(exc):
+                diagnostics["sdk_rejection_kind"] = "explicit_client_rejection"
+                diagnostics["outcome_unknown"] = False
+                raise LiveFakNoFill(
+                    f"{side} FAK was explicitly rejected without an accepted order",
+                    diagnostic_fields=diagnostics,
+                ) from exc
             if hasattr(exc, "status"):
                 logger.error(
                     "LIVE_CLOB_REQUEST_REJECTED side=%s status=%s code=%s restriction=%s retry_after=%s sdk_order_price=%s",
@@ -2592,15 +3373,17 @@ class PolymarketLiveExecutor:
                 diagnostic_fields=diagnostics,
             ) from exc
 
-        accepted = bool(_field(response, "ok", default=False))
-        order_id = _field(response, "order_id", "orderId")
+        success = _field(response, "ok", "success")
+        order_id = _field(response, "order_id", "orderID", "orderId") or None
+        accepted = success is True or (success is None and order_id is not None)
         status = _event_status(_field(response, "status", default="unknown"))
         details = {
             "order_id": str(order_id) if order_id is not None else None,
             "order_status": status,
+            **_post_amount_diagnostics(response),
             "trade_ids": [
                 str(item)
-                for item in (_field(response, "trade_ids", "tradeIds", default=()) or ())
+                for item in (_field(response, "trade_ids", "tradeIDs", "tradeIds", default=()) or ())
             ],
             "transactions_hashes": [
                 str(item)
@@ -2609,7 +3392,9 @@ class PolymarketLiveExecutor:
                 )
             ],
             "rejection_code": _field(response, "code"),
-            "rejection_message": _field(response, "message"),
+            "rejection_message": _safe_diagnostic_text(
+                _field(response, "message", "error_msg", "errorMsg", "error") or ""
+            ),
             "fee_accounting": "paper_fee_formula_applied_to_live_vwap",
             **signed_details,
         }
@@ -2618,6 +3403,12 @@ class PolymarketLiveExecutor:
         details["live_order_timing"] = dict(timing_context or {})
         _ACTIVE_ORDER_TRACE.reset(token)
         if not accepted:
+            if success is not False or order_id:
+                raise LiveOrderUnknown(
+                    f"{side} FAK POST returned an ambiguous acknowledgement",
+                    diagnostic_fields=details,
+                )
+            details["sdk_rejection_kind"] = _post_rejection_kind(details["rejection_message"])
             if side.upper() == "SELL" and _is_explicit_balance_allowance_rejection_response(response):
                 details["sdk_rejection_kind"] = "insufficient_balance_or_allowance"
                 details["outcome_unknown"] = False
@@ -2648,44 +3439,11 @@ class PolymarketLiveExecutor:
                 diagnostic_fields=details,
             )
 
-        making = _field(response, "making_amount", "makingAmount", "maker_amount", "makerAmount")
-        taking = _field(response, "taking_amount", "takingAmount", "taker_amount", "takerAmount")
-        if making is None or taking is None:
+        fill = _post_fill(response, side, requested_qty, self.fee_rate)
+        if fill is None or order_id is None:
             raise LiveOrderUnknown(
-                f"accepted {side} FAK response omitted matched amounts order_id={order_id}",
+                f"accepted {side} FAK POST omitted valid matched amounts or order ID",
                 diagnostic_fields=details,
             )
-        try:
-            making_amount, taking_amount = float(making), float(taking)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise LiveOrderUnknown(
-                f"accepted {side} FAK returned unparseable amounts order_id={order_id}",
-                diagnostic_fields=details,
-            ) from exc
-        if not (math.isfinite(making_amount) and math.isfinite(taking_amount)):
-            raise LiveOrderUnknown(
-                f"accepted {side} FAK returned invalid amounts order_id={order_id}",
-                diagnostic_fields=details,
-            )
-        if side == "BUY":
-            filled_qty, notional = taking_amount, making_amount
-        else:
-            filled_qty, notional = making_amount, taking_amount
-        if filled_qty <= 1e-9 or notional <= 1e-9:
-            return True, None, details
-        vwap = notional / filled_qty
-        if not (math.isfinite(vwap) and 0 < vwap < 1):
-            raise LiveOrderUnknown(
-                f"{side} FAK returned invalid VWAP order_id={order_id}",
-                diagnostic_fields=details,
-            )
-        fee = filled_qty * self.fee_rate * vwap * (1.0 - vwap)
-        fill = Fill(
-            requested_qty=requested_qty,
-            filled_qty=filled_qty,
-            notional=notional,
-            fee=fee,
-            vwap=vwap,
-            levels=({"price": vwap, "available_size": filled_qty, "filled_size": filled_qty},),
-        )
+        details["fill_source"] = "POST_RESPONSE"
         return True, fill, details

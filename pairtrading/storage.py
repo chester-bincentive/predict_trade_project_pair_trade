@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import math
+import hashlib
+import time
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +122,71 @@ class Store:
                 details_json TEXT NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS shadow_events_trade ON shadow_events(trade_id, id);
+            CREATE TABLE IF NOT EXISTS live_order_intents (
+                intent_id TEXT PRIMARY KEY,
+                trade_id INTEGER NOT NULL REFERENCES shadow_trades(id),
+                market_key TEXT NOT NULL,
+                condition_id TEXT,
+                asset_id TEXT NOT NULL,
+                side TEXT NOT NULL,
+                order_type TEXT NOT NULL,
+                requested_qty REAL NOT NULL,
+                limit_price TEXT,
+                state TEXT NOT NULL,
+                order_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                details_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS live_order_intents_order_id
+                ON live_order_intents(order_id);
+            CREATE INDEX IF NOT EXISTS live_order_intents_trade
+                ON live_order_intents(trade_id, created_at);
+            CREATE TABLE IF NOT EXISTS live_order_intent_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                intent_id TEXT NOT NULL REFERENCES live_order_intents(intent_id),
+                event_at TEXT NOT NULL,
+                state TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                order_id TEXT,
+                details_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS live_order_intent_events_intent
+                ON live_order_intent_events(intent_id, id);
+            CREATE TABLE IF NOT EXISTS live_exchange_events (
+                event_key TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                order_id TEXT,
+                trade_id TEXT,
+                condition_id TEXT,
+                asset_id TEXT,
+                status TEXT,
+                event_at REAL,
+                received_at REAL NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS live_exchange_events_order
+                ON live_exchange_events(order_id, received_at);
+            CREATE INDEX IF NOT EXISTS live_exchange_events_trade
+                ON live_exchange_events(trade_id, received_at);
+            CREATE TABLE IF NOT EXISTS live_order_trade_fills (
+                trade_id TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                condition_id TEXT,
+                asset_id TEXT,
+                side TEXT,
+                size TEXT NOT NULL,
+                price TEXT NOT NULL,
+                status TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'UNKNOWN',
+                matched_at REAL,
+                updated_at REAL NOT NULL,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY(trade_id, order_id)
+            );
+            CREATE INDEX IF NOT EXISTS live_order_trade_fills_order
+                ON live_order_trade_fills(order_id, status, matched_at);
             CREATE TABLE IF NOT EXISTS runtime_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 run_id TEXT NOT NULL, event_at TEXT NOT NULL, event_type TEXT NOT NULL,
@@ -141,6 +208,11 @@ class Store:
             self.db.execute("ALTER TABLE shadow_trades ADD COLUMN entry_legs_json TEXT NOT NULL DEFAULT '[]'")
         if "exit_legs_json" not in trade_columns:
             self.db.execute("ALTER TABLE shadow_trades ADD COLUMN exit_legs_json TEXT NOT NULL DEFAULT '[]'")
+        fill_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(live_order_trade_fills)")}
+        if "source" not in fill_columns:
+            self.db.execute(
+                "ALTER TABLE live_order_trade_fills ADD COLUMN source TEXT NOT NULL DEFAULT 'UNKNOWN'"
+            )
         self.db.commit()
 
     def close(self) -> None:
@@ -281,6 +353,278 @@ class Store:
                 f"INSERT INTO shadow_events ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)})",
                 tuple(row.get(field) for field in fields),
             )
+
+    def record_live_order_intent(
+        self, *, intent_id: str, trade_id: int, market_key: str,
+        condition_id: str | None, asset_id: str, side: str, order_type: str,
+        requested_qty: float, limit_price: str | None, state: str,
+        event_type: str, order_id: str | None = None,
+        details: dict[str, Any] | None = None, event_at: str | None = None,
+    ) -> None:
+        """Durably journal an order intent and each lifecycle transition.
+
+        This is an appendable audit trail, not a trading gate: an unresolved
+        intent never prevents an unrelated market from being evaluated.
+        """
+        if event_at is None:
+            from datetime import datetime, timezone
+            event_at = datetime.now(timezone.utc).isoformat()
+        payload = json.dumps(details or {}, separators=(",", ":"))
+        with self.db:
+            if order_id:
+                existing_owner = self.db.execute(
+                    "SELECT intent_id FROM live_order_intents WHERE order_id=? AND intent_id<>? LIMIT 1",
+                    (str(order_id), str(intent_id)),
+                ).fetchone()
+                if existing_owner is not None:
+                    raise ValueError(
+                        f"CLOB order {order_id} is already owned by another persisted intent"
+                    )
+            previous = self.db.execute(
+                "SELECT trade_id,market_key,condition_id,asset_id,side,order_type,requested_qty,limit_price "
+                "FROM live_order_intents WHERE intent_id=?",
+                (intent_id,),
+            ).fetchone()
+            immutable = (int(trade_id), market_key, condition_id, asset_id,
+                         side.upper(), order_type.upper(), float(requested_qty),
+                         None if limit_price is None else str(limit_price))
+            if previous is not None:
+                persisted = (int(previous["trade_id"]), str(previous["market_key"]),
+                             previous["condition_id"], str(previous["asset_id"]),
+                             str(previous["side"]).upper(), str(previous["order_type"]).upper(),
+                             float(previous["requested_qty"]), previous["limit_price"])
+                if persisted != immutable:
+                    raise ValueError(f"live order intent identity changed: {intent_id}")
+            self.db.execute(
+                """INSERT INTO live_order_intents
+                   (intent_id,trade_id,market_key,condition_id,asset_id,side,order_type,
+                    requested_qty,limit_price,state,order_id,created_at,updated_at,details_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(intent_id) DO UPDATE SET
+                     state=excluded.state,
+                     order_id=COALESCE(excluded.order_id,live_order_intents.order_id),
+                     updated_at=excluded.updated_at,
+                     details_json=excluded.details_json""",
+                (intent_id, int(trade_id), market_key, condition_id, asset_id,
+                 side.upper(), order_type.upper(), float(requested_qty),
+                 None if limit_price is None else str(limit_price), state,
+                 order_id, event_at, event_at, payload),
+            )
+            self.db.execute(
+                """INSERT INTO live_order_intent_events
+                   (intent_id,event_at,state,event_type,order_id,details_json)
+                   VALUES (?,?,?,?,?,?)""",
+                (intent_id, event_at, state, event_type, order_id, payload),
+            )
+
+    def live_order_owner(self, order_id: str) -> dict[str, Any] | None:
+        """Find the persisted strategy intent that owns a CLOB order ID."""
+        rows = self.db.execute(
+            """SELECT intent_id,trade_id,market_key,condition_id,asset_id,side,
+                      order_type,requested_qty,limit_price,state,order_id
+               FROM live_order_intents WHERE order_id=? ORDER BY updated_at DESC""",
+            (str(order_id),),
+        ).fetchall()
+        if not rows:
+            return None
+        # Multiple owners for one server order ID are an integrity failure; do
+        # not silently choose one during cancel/reconciliation.
+        if len(rows) != 1:
+            return {"ownership_conflict": True, "owner_count": len(rows)}
+        return dict(rows[0])
+
+    def attach_live_order_intent_order_id(
+        self, *, intent_id: str, order_id: str, event_type: str,
+        details: dict[str, Any] | None = None, event_at: str | None = None,
+    ) -> bool:
+        """Attach an exchange order ID to its already-persisted intent."""
+        if event_at is None:
+            from datetime import datetime, timezone
+            event_at = datetime.now(timezone.utc).isoformat()
+        payload = json.dumps(details or {}, separators=(",", ":"))
+        with self.db:
+            existing_owner = self.db.execute(
+                "SELECT intent_id FROM live_order_intents WHERE order_id=? AND intent_id<>? LIMIT 1",
+                (str(order_id), str(intent_id)),
+            ).fetchone()
+            if existing_owner is not None:
+                raise ValueError(
+                    f"CLOB order {order_id} is already owned by another persisted intent"
+                )
+            row = self.db.execute(
+                "SELECT state,order_id FROM live_order_intents WHERE intent_id=?",
+                (str(intent_id),),
+            ).fetchone()
+            if row is None:
+                return False
+            existing = str(row["order_id"] or "")
+            if existing and existing != str(order_id):
+                raise ValueError(f"live order intent {intent_id} already owns a different order ID")
+            state = str(row["state"] or "RECONCILIATION_PENDING")
+            self.db.execute(
+                "UPDATE live_order_intents SET order_id=?,updated_at=? WHERE intent_id=?",
+                (str(order_id), event_at, str(intent_id)),
+            )
+            self.db.execute(
+                """INSERT INTO live_order_intent_events
+                   (intent_id,event_at,state,event_type,order_id,details_json)
+                   VALUES (?,?,?,?,?,?)""",
+                (str(intent_id), event_at, state, event_type, str(order_id), payload),
+            )
+        return True
+
+    @staticmethod
+    def _live_event_epoch(payload: dict[str, Any], received_at: float) -> float:
+        raw = next((payload.get(key) for key in (
+            "last_update", "lastUpdate", "matchtime", "match_time", "matchTime",
+            "timestamp", "created_at", "createdAt",
+        ) if payload.get(key) is not None), None)
+        if raw is None:
+            return received_at
+        try:
+            value = float(raw)
+            if value > 100_000_000_000:
+                value /= 1000.0
+            return value if math.isfinite(value) and value > 0 else received_at
+        except (TypeError, ValueError, OverflowError):
+            return received_at
+
+    def record_live_exchange_event(
+        self, *, source: str, entity_type: str, payload: dict[str, Any],
+        received_at: float | None = None,
+    ) -> bool:
+        """Persist exchange notifications before applying them to the live ledger.
+
+        Raw messages are deduplicated by a stable content hash. Trade fills are
+        projected per (trade_id, order_id), so a repeated WS delivery cannot
+        double-count a fill while a later status update remains auditable.
+        """
+        received = time.time() if received_at is None else float(received_at)
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        event_key = hashlib.sha256(
+            f"{source.upper()}\0{entity_type.lower()}\0{raw}".encode("utf-8")
+        ).hexdigest()
+        order_id = str(payload.get("id", payload.get("order_id", payload.get("orderId", ""))) or "")
+        trade_id = str(payload.get("trade_id", payload.get("tradeId", "")) or "")
+        if entity_type.lower() == "trade":
+            trade_id = str(payload.get("id", trade_id) or "")
+            order_id = ""
+        condition_id = str(payload.get("market", payload.get("condition_id", "")) or "") or None
+        asset_id = str(payload.get("asset_id", payload.get("assetId", "")) or "") or None
+        status = str(payload.get("status", "") or "").upper()
+        event_at = self._live_event_epoch(payload, received)
+        with self.db:
+            cursor = self.db.execute(
+                """INSERT OR IGNORE INTO live_exchange_events
+                   (event_key,source,entity_type,order_id,trade_id,condition_id,asset_id,
+                    status,event_at,received_at,payload_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (event_key, source.upper(), entity_type.lower(), order_id or None,
+                 trade_id or None, condition_id, asset_id, status or None,
+                 event_at, received, raw),
+            )
+            inserted = cursor.rowcount > 0
+            if entity_type.lower() == "trade" and trade_id:
+                fills: list[dict[str, Any]] = []
+                taker_order_id = str(payload.get("taker_order_id", payload.get("takerOrderId", "")) or "")
+                if taker_order_id:
+                    fills.append({
+                        "order_id": taker_order_id,
+                        "asset_id": asset_id,
+                        "side": str(payload.get("side", "") or "").upper(),
+                        "size": payload.get("size", payload.get("amount")),
+                        "price": payload.get("price"),
+                    })
+                for maker in payload.get("maker_orders", payload.get("makerOrders", ())) or ():
+                    maker_order_id = str(maker.get("order_id", maker.get("orderId", "")) or "")
+                    if not maker_order_id:
+                        continue
+                    fills.append({
+                        "order_id": maker_order_id,
+                        "asset_id": maker.get("asset_id", maker.get("assetId", asset_id)),
+                        "side": str(maker.get("side", payload.get("side", "")) or "").upper(),
+                        "size": maker.get("matched_amount", maker.get("matchedAmount", maker.get("size"))),
+                        "price": maker.get("price", payload.get("price")),
+                    })
+                for fill in fills:
+                    try:
+                        size = str(fill["size"])
+                        price = str(fill["price"])
+                        size_value = float(size)
+                        price_value = float(price)
+                        if (
+                            not math.isfinite(size_value) or size_value <= 0
+                            or not math.isfinite(price_value) or price_value <= 0
+                        ):
+                            continue
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        continue
+                    fill_json = json.dumps(fill, sort_keys=True, separators=(",", ":"), default=str)
+                    self.db.execute(
+                        """INSERT INTO live_order_trade_fills
+                           (trade_id,order_id,condition_id,asset_id,side,size,price,status,source,
+                            matched_at,updated_at,payload_json)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                           ON CONFLICT(trade_id,order_id) DO UPDATE SET
+                             asset_id=CASE WHEN excluded.updated_at >= live_order_trade_fills.updated_at
+                                           THEN excluded.asset_id ELSE live_order_trade_fills.asset_id END,
+                             side=CASE WHEN excluded.updated_at >= live_order_trade_fills.updated_at
+                                       THEN excluded.side ELSE live_order_trade_fills.side END,
+                             size=CASE WHEN excluded.updated_at >= live_order_trade_fills.updated_at
+                                       THEN excluded.size ELSE live_order_trade_fills.size END,
+                             price=CASE WHEN excluded.updated_at >= live_order_trade_fills.updated_at
+                                        THEN excluded.price ELSE live_order_trade_fills.price END,
+                             status=CASE WHEN excluded.updated_at >= live_order_trade_fills.updated_at
+                                         THEN excluded.status ELSE live_order_trade_fills.status END,
+                             source=CASE WHEN excluded.updated_at >= live_order_trade_fills.updated_at
+                                         THEN excluded.source ELSE live_order_trade_fills.source END,
+                             matched_at=COALESCE(live_order_trade_fills.matched_at,excluded.matched_at),
+                             updated_at=MAX(live_order_trade_fills.updated_at,excluded.updated_at),
+                             payload_json=CASE WHEN excluded.updated_at >= live_order_trade_fills.updated_at
+                                               THEN excluded.payload_json ELSE live_order_trade_fills.payload_json END""",
+                        (trade_id, fill["order_id"], condition_id, fill.get("asset_id"),
+                         fill.get("side"), size, price, status or "UNKNOWN", source.upper(),
+                         event_at, received, fill_json),
+                    )
+        return inserted
+
+    def live_user_trade_rows(self, order_id: str) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            """SELECT trade_id,size,price,status,source,matched_at,asset_id,side
+               FROM live_order_trade_fills WHERE order_id=? ORDER BY matched_at,trade_id""",
+            (str(order_id),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def live_rest_trade_order_candidates(
+        self, *, condition_id: str, asset_id: str,
+        after_epoch: float, before_epoch: float,
+    ) -> list[str]:
+        rows = self.db.execute(
+            """SELECT DISTINCT order_id FROM live_order_trade_fills
+               WHERE condition_id=? AND asset_id=?
+                 AND UPPER(source)='REST' AND UPPER(status)!='FAILED'
+                 AND matched_at>=? AND matched_at<=?
+               ORDER BY order_id""",
+            (str(condition_id), str(asset_id), float(after_epoch), float(before_epoch)),
+        ).fetchall()
+        return [str(row[0]) for row in rows if row[0]]
+
+    def live_order_intents_for_recovery(self) -> list[dict[str, Any]]:
+        terminal = (
+            "REJECTED", "PREPARATION_FAILED", "ZERO_FILL_CONFIRMED", "FILLED",
+            "PARTIALLY_FILLED_CANCELLED",
+        )
+        placeholders = ",".join("?" for _ in terminal)
+        rows = self.db.execute(
+            f"""SELECT intent_id,trade_id,market_key,condition_id,asset_id,side,
+                       order_type,requested_qty,limit_price,state,order_id,created_at,updated_at
+                FROM live_order_intents
+                WHERE state NOT IN ({placeholders})
+                ORDER BY updated_at""",
+            terminal,
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def record_runtime_event(self, *, run_id: str, event_type: str,
                              market_key: str | None = None, venue: str | None = None,

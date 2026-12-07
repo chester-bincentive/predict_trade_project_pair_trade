@@ -26,6 +26,8 @@ jobs:
           docker run --rm \
             --volume "$GITHUB_WORKSPACE:/workspace" \
             --volume "$HOME/.cargo:/root/.cargo" \
+            --volume "$HOME/.rustup:/root/.rustup" \
+            --env RUSTUP_HOME=/root/.rustup \
             --workdir /workspace \
             public.ecr.aws/amazonlinux/amazonlinux:2023 \
             bash -euc '

@@ -20,8 +20,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust_order_gateway -> target
-      - name: Build release binary
-        run: cargo build --locked --release --manifest-path rust_order_gateway/Cargo.toml
+          shared-key: amazonlinux-2023-glibc-2.34
+      - name: Build release binary for Amazon Linux 2023
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --volume "$HOME/.cargo:/root/.cargo" \
+            --workdir /workspace \
+            public.ecr.aws/amazonlinux/amazonlinux:2023 \
+            bash -euc '
+              dnf install -y gcc gcc-c++ cmake perl make pkgconf-pkg-config
+              source /root/.cargo/env
+              cargo build --locked --release --manifest-path rust_order_gateway/Cargo.toml
+            '
       - name: Package binary
         run: |
           mkdir -p dist

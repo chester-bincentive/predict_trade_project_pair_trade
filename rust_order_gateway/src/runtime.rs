@@ -1109,14 +1109,14 @@ struct OrderJournal(mpsc::Sender<OrderWrite>);
 
 impl OrderJournal {
     async fn open(path: PathBuf) -> Result<Self, String> {
-        let (sender, mut receiver) = mpsc::channel::<OrderWrite>(64);
+        let (sender, mut receiver) = mpsc::channel::<OrderWrite>(512);
         let (ready, started) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("rust-order-journal".into())
             .spawn(move || {
                 let db = Connection::open(path).and_then(|db| {
                     db.busy_timeout(Duration::from_secs(5))?;
-                    db.execute_batch("PRAGMA synchronous=FULL;")?;
+                    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
                     Ok(db)
                 });
                 match db {
@@ -1138,6 +1138,26 @@ impl OrderJournal {
         Ok(Self(sender))
     }
 
+    fn enqueue(&self, write: impl FnOnce(&mut Connection) + Send + 'static) -> Result<(), String> {
+        self.0
+            .try_send(Box::new(write))
+            .map_err(|error| format!("enqueue order journal write: {error}"))
+    }
+
+    async fn flush(&self) {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        if self
+            .0
+            .send(Box::new(move |_| {
+                let _ = done.send(());
+            }))
+            .await
+            .is_ok()
+        {
+            let _ = wait.await;
+        }
+    }
+
     async fn write<T: Send + 'static>(
         &self,
         write: impl FnOnce(&mut Connection) -> Result<T, String> + Send + 'static,
@@ -1153,6 +1173,25 @@ impl OrderJournal {
             .await
             .map_err(|_| "order journal lost write result".to_owned())?
     }
+}
+
+async fn load_next_trade_id(path: PathBuf) -> Result<i64, String> {
+    with_db(path, |db| {
+        let max_shadow: i64 = db
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM shadow_trades", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| format!("read max shadow_trades id: {e}"))?;
+        let max_pos: i64 = db
+            .query_row(
+                "SELECT COALESCE(MAX(trade_id), 0) FROM rust_live_positions",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("read max rust_live_positions trade_id: {e}"))?;
+        Ok(max_shadow.max(max_pos) + 1)
+    })
+    .await
 }
 async fn save_position(path: PathBuf, position: Position) -> Result<(), String> {
     with_db(path, move |db| {
@@ -1232,19 +1271,42 @@ fn write_new_position(
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let decision_at = iso_epoch(decision_epoch);
-    tx.execute("INSERT INTO shadow_trades(run_id,market_key,scenario_key,signal,decision_at,decision_epoch,
-            bucket,zscore,history_markets,requested_shares,status,paired_shares,entry_legs_json,exit_legs_json,payload_json)
-            VALUES(?1,?2,'rust_owned_live_runtime',?3,?4,?5,?6,?7,?8,?9,?10,0,'[]','[]',?11)",
-            params![position.run_id,position.market_key,position.signal,decision_at,decision_epoch,bucket,zscore,
-                history,position.requested_shares,position.status,payload]).map_err(|e| format!("insert live trade: {e}"))?;
-    position.trade_id = tx.last_insert_rowid();
+    if position.trade_id > 0 {
+        tx.execute(
+            "INSERT INTO shadow_trades(id,run_id,market_key,scenario_key,signal,decision_at,decision_epoch,
+                bucket,zscore,history_markets,requested_shares,status,paired_shares,entry_legs_json,exit_legs_json,payload_json)
+                VALUES(?1,?2,?3,'rust_owned_live_runtime',?4,?5,?6,?7,?8,?9,?10,?11,0,'[]','[]',?12)",
+            params![
+                position.trade_id,
+                position.run_id,
+                position.market_key,
+                position.signal,
+                decision_at,
+                decision_epoch,
+                bucket,
+                zscore,
+                history,
+                position.requested_shares,
+                position.status,
+                payload
+            ],
+        )
+        .map_err(|e| format!("insert live trade: {e}"))?;
+    } else {
+        tx.execute("INSERT INTO shadow_trades(run_id,market_key,scenario_key,signal,decision_at,decision_epoch,
+                bucket,zscore,history_markets,requested_shares,status,paired_shares,entry_legs_json,exit_legs_json,payload_json)
+                VALUES(?1,?2,'rust_owned_live_runtime',?3,?4,?5,?6,?7,?8,?9,?10,0,'[]','[]',?11)",
+                params![position.run_id,position.market_key,position.signal,decision_at,decision_epoch,bucket,zscore,
+                    history,position.requested_shares,position.status,payload]).map_err(|e| format!("insert live trade: {e}"))?;
+        position.trade_id = tx.last_insert_rowid();
+        let actual_payload = position.legacy_payload().to_string();
+        tx.execute(
+            "UPDATE shadow_trades SET payload_json=?1 WHERE id=?2",
+            params![actual_payload, position.trade_id],
+        )
+        .map_err(|e| format!("update initial live trade payload: {e}"))?;
+    }
     let state = serde_json::to_string(&position).map_err(|e| e.to_string())?;
-    let actual_payload = position.legacy_payload().to_string();
-    tx.execute(
-        "UPDATE shadow_trades SET payload_json=?1 WHERE id=?2",
-        params![actual_payload, position.trade_id],
-    )
-    .map_err(|e| format!("update initial live trade payload: {e}"))?;
     tx.execute("INSERT INTO rust_live_positions(trade_id,market_key,condition_id,status,state_json,updated_at)
             VALUES(?1,?2,?3,?4,?5,?6)", params![position.trade_id,position.market_key,
                 position.condition_id,position.status,state,epoch_seconds()])
@@ -1830,6 +1892,7 @@ impl PostLatency {
 struct Runtime {
     post_latency: HashMap<String, PostLatency>,
     order_journal: OrderJournal,
+    next_trade_id: i64,
     settings: RuntimeSettings,
     engine: Arc<Engine>,
     db_path: PathBuf,
@@ -1892,9 +1955,11 @@ pub async fn run(engine: Arc<Engine>, mut user_rx: mpsc::Receiver<Value>) -> Res
         feature_settings,
     )?;
     let run_id = format!("rust-{}-{}", std::process::id(), epoch_seconds() as u64);
+    let next_trade_id = load_next_trade_id(settings.live_db_path.clone()).await?;
     let (tx, mut rx) = mpsc::channel::<RuntimeMessage>(4096);
     let mut runtime = Runtime {
         order_journal: OrderJournal::open(settings.live_db_path.clone()).await?,
+        next_trade_id,
         post_latency: HashMap::new(),
         db_path: settings.live_db_path.clone(),
         settings: settings.clone(),
@@ -2333,10 +2398,10 @@ impl Runtime {
             self.update_exit_signal(position, &feature).await;
             self.maybe_start_exit(position).await;
         }
-        self.schedule_strategy_decision(market_key, feature);
+        self.evaluate_strategy_inline(market_key, feature).await;
     }
 
-    fn schedule_strategy_decision(&mut self, market_key: &str, feature: Value) {
+    async fn evaluate_strategy_inline(&mut self, market_key: &str, mut feature: Value) {
         let captured = feature
             .get("captured_at")
             .and_then(Value::as_f64)
@@ -2345,11 +2410,14 @@ impl Runtime {
             return;
         }
         self.latest_strategy_epoch = captured;
-        if self.strategy_inflight {
-            self.pending_strategy_feature = Some((market_key.to_owned(), feature));
-            return;
+        let decision = crate::strategy::decide(&feature);
+        if decision.get("action").and_then(Value::as_str) == Some("BUY") {
+            if let Some(fields) = feature.as_object_mut() {
+                fields.insert("strategy_decision_epoch".to_owned(), json!(epoch_seconds()));
+            }
+            self.handle_strategy_decision(market_key, &feature, &decision)
+                .await;
         }
-        self.queue_strategy_decision(market_key.to_owned(), feature);
     }
 
     fn queue_strategy_decision(&mut self, market_key: String, mut feature: Value) {
@@ -2554,6 +2622,9 @@ impl Runtime {
             );
             return;
         }
+        let trade_id = self.next_trade_id;
+        self.next_trade_id += 1;
+        position.trade_id = trade_id;
         let cached = self.take_presigned("BUY", &position.token_id, &price, size);
         if let Some(handle) = cached.and_then(|order| {
             order
@@ -2562,49 +2633,77 @@ impl Runtime {
                 .map(str::to_owned)
         }) {
             let started = Instant::now();
-            let persisted = self
-                .order_journal
-                .write(move |db| {
-                    let tx = db
-                        .transaction()
-                        .map_err(|e| format!("begin prepared entry: {e}"))?;
-                    position.status = "ENTRY_POSTING".into();
-                    position.entry_order_state = "POSTING".into();
-                    let mut position = write_new_position(&tx, position)?;
-                    let intent_id = format!("rust-{}-entry-prepared", position.trade_id);
-                    position.entry_intent_id = Some(intent_id.clone());
-                    write_order_intent(
-                        &tx, &position, &intent_id, "ENTRY", "BUY", "GTC", size, &price,
-                    )?;
-                    write_position(&tx, &position)?;
-                    tx.commit()
-                        .map_err(|e| format!("commit prepared entry: {e}"))?;
-                    Ok((position, intent_id))
-                })
-                .await;
-            match persisted {
-                Ok((position, intent_id)) => self.dispatch_prepared_post(
-                    position,
-                    "ENTRY".into(),
-                    intent_id,
-                    handle,
-                    true,
-                    started.elapsed().as_secs_f64() * 1000.0,
-                ),
-                Err(error) => eprintln!(
-                    "RUST_PREPARED_ENTRY_PERSIST_FAILED market={market_key} error={error}"
-                ),
-            }
-            return;
-        }
-        match create_position(&self.order_journal, position.clone()).await {
-            Ok(saved) => position = saved,
-            Err(error) => {
-                eprintln!("RUST_POSITION_PERSIST_FAILED market={market_key} error={error}");
+            position.status = "ENTRY_POSTING".into();
+            position.entry_order_state = "POSTING".into();
+            let intent_id = format!("rust-{trade_id}-entry-prepared");
+            position.entry_intent_id = Some(intent_id.clone());
+            let persist_pos = position.clone();
+            let persist_intent = intent_id.clone();
+            let persist_price = price.clone();
+            let persist_market = market_key.to_owned();
+            if let Err(error) = self.order_journal.enqueue(move |db| {
+                let result = db
+                    .transaction()
+                    .map_err(|e| format!("begin prepared entry: {e}"))
+                    .and_then(|tx| {
+                        let persisted = write_new_position(&tx, persist_pos)?;
+                        write_order_intent(
+                            &tx,
+                            &persisted,
+                            &persist_intent,
+                            "ENTRY",
+                            "BUY",
+                            "GTC",
+                            size,
+                            &persist_price,
+                        )?;
+                        write_position(&tx, &persisted)?;
+                        tx.commit()
+                            .map_err(|e| format!("commit prepared entry: {e}"))
+                    });
+                if let Err(error) = result {
+                    eprintln!(
+                        "RUST_PREPARED_ENTRY_PERSIST_FAILED market={persist_market} trade_id={trade_id} error={error}"
+                    );
+                }
+            }) {
+                eprintln!(
+                    "RUST_PREPARED_ENTRY_ENQUEUE_FAILED market={market_key} trade_id={trade_id} error={error}"
+                );
                 return;
             }
+            self.dispatch_prepared_post(
+                position,
+                "ENTRY".into(),
+                intent_id,
+                handle,
+                true,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+            return;
         }
-        let trade_id = position.trade_id;
+        let persist_pos = position.clone();
+        let persist_market = market_key.to_owned();
+        if let Err(error) = self.order_journal.enqueue(move |db| {
+            let result = db
+                .transaction()
+                .map_err(|e| format!("begin position creation: {e}"))
+                .and_then(|tx| {
+                    let _ = write_new_position(&tx, persist_pos)?;
+                    tx.commit()
+                        .map_err(|e| format!("commit position creation: {e}"))
+                });
+            if let Err(error) = result {
+                eprintln!(
+                    "RUST_POSITION_PERSIST_FAILED market={persist_market} trade_id={trade_id} error={error}"
+                );
+            }
+        }) {
+            eprintln!(
+                "RUST_POSITION_ENQUEUE_FAILED market={market_key} trade_id={trade_id} error={error}"
+            );
+            return;
+        }
         self.positions.insert(trade_id, position.clone());
         self.start_prepare(position, "ENTRY", price, size, None);
     }
@@ -2824,19 +2923,82 @@ impl Runtime {
         let Some(floor) = sell_floor(tick) else {
             return;
         };
-        position.exit_order_state = "PREPARING".into();
-        position.exit_order_created = Some(epoch_seconds());
-        position.last_exit_attempt_epoch =
-            position.exit_order_created.unwrap_or_else(epoch_seconds);
-        position.exit_order_price = Some(floor.clone());
-        position.exit_requested_shares = position.remaining();
-        position.exit_current_order_filled = 0.0;
-        position.exit_current_order_value = 0.0;
-        self.positions.insert(trade_id, position.clone());
-        let _ = save_position(self.db_path.clone(), position.clone()).await;
         let size = position.remaining();
         let cached = self.take_presigned("SELL", &position.token_id, &floor, size);
-        self.start_prepare(position, "EXIT", floor, size, cached);
+        position.exit_order_created = Some(now);
+        position.last_exit_attempt_epoch = now;
+        position.exit_order_price = Some(floor.clone());
+        position.exit_requested_shares = size;
+        position.exit_current_order_filled = 0.0;
+        position.exit_current_order_value = 0.0;
+        if let Some(handle) = cached
+            .as_ref()
+            .and_then(|order| order.get("handle").and_then(Value::as_str).map(str::to_owned))
+        {
+            let started = Instant::now();
+            let intent_id = format!(
+                "rust-{trade_id}-exit-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            position.exit_intent_id = Some(intent_id.clone());
+            position.exit_order_state = "POSTING".into();
+            position.status = "EXIT_POSTING".into();
+            let persist_pos = position.clone();
+            let persist_intent = intent_id.clone();
+            let persist_price = floor.clone();
+            if let Err(error) = self.order_journal.enqueue(move |db| {
+                let result = db
+                    .transaction()
+                    .map_err(|e| format!("begin prepared exit: {e}"))
+                    .and_then(|tx| {
+                        write_order_intent(
+                            &tx,
+                            &persist_pos,
+                            &persist_intent,
+                            "EXIT",
+                            "SELL",
+                            "FAK",
+                            size,
+                            &persist_price,
+                        )?;
+                        write_position(&tx, &persist_pos)?;
+                        tx.commit()
+                            .map_err(|e| format!("commit prepared exit: {e}"))
+                    });
+                if let Err(error) = result {
+                    eprintln!(
+                        "RUST_PREPARED_EXIT_PERSIST_FAILED trade_id={trade_id} error={error}"
+                    );
+                }
+            }) {
+                eprintln!(
+                    "RUST_PREPARED_EXIT_ENQUEUE_FAILED trade_id={trade_id} error={error}"
+                );
+                return;
+            }
+            self.dispatch_prepared_post(
+                position,
+                "EXIT".into(),
+                intent_id,
+                handle,
+                true,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+            return;
+        }
+        position.exit_order_state = "PREPARING".into();
+        self.positions.insert(trade_id, position.clone());
+        let persist_pos = position.clone();
+        let _ = self.order_journal.enqueue(move |db| {
+            let _ = db.transaction().and_then(|tx| {
+                let _ = write_position(&tx, &persist_pos);
+                tx.commit()
+            });
+        });
+        self.start_prepare(position, "EXIT", floor, size, None);
     }
 
     fn dispatch_prepared_post(
@@ -3378,6 +3540,7 @@ impl Runtime {
             position.exit_intent_id.clone()
         };
         let Some(intent_id) = intent_id else { return };
+        self.order_journal.flush().await;
         if let Err(error) = transition_intent(
             self.db_path.clone(),
             intent_id,
@@ -3801,19 +3964,37 @@ impl Runtime {
                 }
                 .into();
                 let journal_started = Instant::now();
-                if let Err(error) = record_intent(
-                    &self.order_journal,
-                    &position,
-                    intent_id.clone(),
-                    &phase,
-                    if phase == "ENTRY" { "BUY" } else { "SELL" },
-                    if phase == "ENTRY" { "GTC" } else { "FAK" },
-                    size,
-                    &price,
-                )
-                .await
-                {
-                    eprintln!("RUST_ORDER_INTENT_PERSIST_FAILED trade_id={trade_id} error={error}");
+                let persist_pos = position.clone();
+                let persist_intent = intent_id.clone();
+                let persist_phase = phase.clone();
+                let persist_side = if phase == "ENTRY" { "BUY" } else { "SELL" };
+                let persist_order_type = if phase == "ENTRY" { "GTC" } else { "FAK" };
+                let persist_price = price.clone();
+                if let Err(error) = self.order_journal.enqueue(move |db| {
+                    let result = db
+                        .transaction()
+                        .map_err(|e| format!("begin order intent: {e}"))
+                        .and_then(|tx| {
+                            write_order_intent(
+                                &tx,
+                                &persist_pos,
+                                &persist_intent,
+                                &persist_phase,
+                                persist_side,
+                                persist_order_type,
+                                size,
+                                &persist_price,
+                            )?;
+                            write_position(&tx, &persist_pos)?;
+                            tx.commit().map_err(|e| format!("commit order intent: {e}"))
+                        });
+                    if let Err(error) = result {
+                        eprintln!(
+                            "RUST_ORDER_INTENT_PERSIST_FAILED trade_id={trade_id} error={error}"
+                        );
+                    }
+                }) {
+                    eprintln!("RUST_ORDER_INTENT_ENQUEUE_FAILED trade_id={trade_id} error={error}");
                     if phase == "ENTRY" {
                         position.entry_order_state = "ZERO_FILL_CONFIRMED".into();
                         position.status = "NO_POSITION".into();
@@ -3841,6 +4022,9 @@ impl Runtime {
                 result,
                 timing,
             } => {
+                // Ensure the async pre-POST journal insert has committed before
+                // updating shadow_trades / live_order_intents on the cold path.
+                self.order_journal.flush().await;
                 self.post_latency
                     .entry(phase.clone())
                     .or_default()
@@ -4269,10 +4453,10 @@ impl Runtime {
                 self.presign_inflight.remove(&key);
                 match result {
                     Ok(prepared) => {
-                        let expires = epoch_seconds() + 1.25;
+                        let expires = epoch_seconds() + 14.0;
                         self.presigned.insert(key.clone(), (prepared, expires));
                         eprintln!(
-                            "RUST_PRESIGN_READY side={} token={} price={} size={:.6} ttl_ms=1250",
+                            "RUST_PRESIGN_READY side={} token={} price={} size={:.6} ttl_ms=14000",
                             side, token_id, price, size
                         );
                     }
@@ -4902,7 +5086,7 @@ impl Runtime {
             .max(self.settings.min_order_size)
             .max(meta.minimum_order_size);
         // Keep the current signal price first, then adjacent exact tick prices.
-        for delta in [0, -1, 1, -2, 2] {
+        for delta in [0, -1, 1, -2, 2, -3, 3, -4, 4] {
             let Some(offset) = self.settings.buy_offset_ticks.checked_add_signed(delta) else {
                 continue;
             };
@@ -4961,9 +5145,9 @@ impl Runtime {
         if self
             .presigned
             .get(&key)
-            .is_some_and(|(_, expires)| *expires > now + 0.25)
+            .is_some_and(|(_, expires)| *expires > now + 3.0)
             || self.presign_inflight.contains(&key)
-            || (side == "BUY" && self.presign_inflight.len() >= 12)
+            || (side == "BUY" && self.presign_inflight.len() >= 32)
             || now - self.presign_last_refresh.get(&key).copied().unwrap_or(0.0) < 0.5
         {
             return;
@@ -4980,7 +5164,7 @@ impl Runtime {
         tokio::spawn(async move {
             let request = json!({"token_id":token_id,"side":side,"price":price_for_task,
                 "size":format!("{size:.6}"),"order_type":if side=="BUY"{"GTC"}else{"FAK"},
-                "post_only":false,"tick_size":tick_size,"handle_ttl_seconds":1.5});
+                "post_only":false,"tick_size":tick_size,"handle_ttl_seconds":15.0});
             let result = match timeout(Duration::from_secs(8), engine.prepare_limit(&request)).await
             {
                 Ok(Ok(value)) => Ok(value),

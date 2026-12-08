@@ -1158,6 +1158,7 @@ impl OrderJournal {
         }
     }
 
+    #[cfg(test)]
     async fn write<T: Send + 'static>(
         &self,
         write: impl FnOnce(&mut Connection) -> Result<T, String> + Send + 'static,
@@ -1314,6 +1315,7 @@ fn write_new_position(
     Ok(position)
 }
 
+#[cfg(test)]
 async fn create_position(journal: &OrderJournal, position: Position) -> Result<Position, String> {
     journal
         .write(move |db| {
@@ -1362,6 +1364,7 @@ async fn record_event(
     .await
 }
 
+#[cfg(test)]
 async fn record_intent(
     journal: &OrderJournal,
     position: &Position,
@@ -2867,13 +2870,47 @@ impl Runtime {
             position.exit_triggered = true;
             position.exit_reason = Some(if crossed { "ou_threshold" } else { "max_hold" }.into());
             position.features["exit_ou_score"] = score.map_or(Value::Null, |v| json!(v));
+            position.features["exit_ws_received_epoch"] = features
+                .get("polymarket_ws_received_epoch")
+                .cloned()
+                .unwrap_or_else(|| json!(now));
+            position.features["exit_decision_epoch"] = json!(epoch_seconds());
             position.status = "OPEN".into();
-            let _=record_event(self.db_path.clone(),self.run_id.clone(),position.market_key.clone(),Some(trade_id),
-                "EXIT_RULE".into(),if crossed{"OU_EXIT_TRIGGERED"}else{"MAX_HOLD_EXIT_TRIGGERED"}.into(),
-                json!({"reason":position.exit_reason,"ou_score":score,"max_hold_due_epoch":position.max_hold_due_epoch,
-                    "trigger_source":if crossed{"polymarket_websocket_update"}else{"independent_clock"}})).await;
             self.positions.insert(trade_id, position.clone());
-            let _ = save_position(self.db_path.clone(), position).await;
+            let persist_pos = position.clone();
+            let _ = self.order_journal.enqueue(move |db| {
+                let _ = db.transaction().and_then(|tx| {
+                    let _ = write_position(&tx, &persist_pos);
+                    tx.commit()
+                });
+            });
+            let db_path = self.db_path.clone();
+            let run_id = self.run_id.clone();
+            let market_key = position.market_key.clone();
+            let status = if crossed {
+                "OU_EXIT_TRIGGERED"
+            } else {
+                "MAX_HOLD_EXIT_TRIGGERED"
+            }
+            .to_owned();
+            let details = json!({
+                "reason": position.exit_reason,
+                "ou_score": score,
+                "max_hold_due_epoch": position.max_hold_due_epoch,
+                "trigger_source": if crossed { "polymarket_websocket_update" } else { "independent_clock" }
+            });
+            tokio::spawn(async move {
+                let _ = record_event(
+                    db_path,
+                    run_id,
+                    market_key,
+                    Some(trade_id),
+                    "EXIT_RULE".into(),
+                    status,
+                    details,
+                )
+                .await;
+            });
         }
     }
 
@@ -3011,12 +3048,16 @@ impl Runtime {
         intent_commit_ms: f64,
     ) {
         let intent_committed_epoch = epoch_seconds();
-        let ws_received_epoch = (phase == "ENTRY")
-            .then(|| position.features["polymarket_ws_received_epoch"].as_f64())
-            .flatten();
-        let decision_epoch = (phase == "ENTRY")
-            .then(|| position.features["strategy_decision_epoch"].as_f64())
-            .flatten();
+        let ws_received_epoch = if phase == "ENTRY" {
+            position.features["polymarket_ws_received_epoch"].as_f64()
+        } else {
+            position.features["exit_ws_received_epoch"].as_f64()
+        };
+        let decision_epoch = if phase == "ENTRY" {
+            position.features["strategy_decision_epoch"].as_f64()
+        } else {
+            position.features["exit_decision_epoch"].as_f64()
+        };
         let trade_id = position.trade_id;
         self.positions.insert(trade_id, position);
         let engine = Arc::clone(&self.engine);
@@ -4933,10 +4974,32 @@ impl Runtime {
                     if let Some(mut current) = self.positions.get(&trade_id).cloned() {
                         current.exit_triggered = true;
                         current.exit_reason = Some("max_hold".into());
+                        current.features["exit_ws_received_epoch"] = json!(now);
+                        current.features["exit_decision_epoch"] = json!(epoch_seconds());
                         self.positions.insert(trade_id, current.clone());
-                        let _ = save_position(self.db_path.clone(), current).await;
-                        let _=record_event(self.db_path.clone(),self.run_id.clone(),position.market_key.clone(),Some(trade_id),
-                            "EXIT_RULE".into(),"MAX_HOLD_EXIT_TRIGGERED".into(),json!({"trigger_source":"independent_clock","due_epoch":position.max_hold_due_epoch})).await;
+                        let persist_pos = current.clone();
+                        let _ = self.order_journal.enqueue(move |db| {
+                            let _ = db.transaction().and_then(|tx| {
+                                let _ = write_position(&tx, &persist_pos);
+                                tx.commit()
+                            });
+                        });
+                        let db_path = self.db_path.clone();
+                        let run_id = self.run_id.clone();
+                        let market_key = position.market_key.clone();
+                        let due_epoch = position.max_hold_due_epoch;
+                        tokio::spawn(async move {
+                            let _ = record_event(
+                                db_path,
+                                run_id,
+                                market_key,
+                                Some(trade_id),
+                                "EXIT_RULE".into(),
+                                "MAX_HOLD_EXIT_TRIGGERED".into(),
+                                json!({"trigger_source":"independent_clock","due_epoch":due_epoch}),
+                            )
+                            .await;
+                        });
                     }
                 }
                 let entry_terminal = is_entry_terminal(&position.entry_order_state);

@@ -2795,26 +2795,25 @@ impl Runtime {
         {
             return;
         }
-        if epoch_seconds() - position.last_exit_attempt_epoch < self.settings.poll_seconds {
+        let now = epoch_seconds();
+        if now - position.last_exit_attempt_epoch < self.settings.poll_seconds {
             return;
         }
-        if epoch_seconds() >= position.market_end {
+        if now >= position.market_end {
             position.status = "SETTLEMENT_PENDING".into();
             let _ = save_position(self.db_path.clone(), position.clone()).await;
             self.positions.insert(trade_id, position);
             return;
         }
-        let Some(book) = self.books.get("polymarket", &position.outcome) else {
-            return;
-        };
-        if book.market_key != position.market_key
-            || book.age_seconds(epoch_seconds()) > self.settings.max_book_age_seconds
-            || book.best_bid().is_none()
-        {
+        if position.remaining() <= 1e-6 {
             return;
         }
-        let minimum = self.settings.min_order_size.max(5.0);
-        if position.remaining() + 1e-9 < minimum {
+        if exit_blocked_by_fresh_empty_book(
+            self.books.get("polymarket", &position.outcome),
+            &position.market_key,
+            now,
+            self.settings.max_book_age_seconds,
+        ) {
             return;
         }
         let tick = self
@@ -4926,7 +4925,7 @@ impl Runtime {
         };
         if position.trade_mode.skips_exits()
             || position.status != "OPEN"
-            || position.remaining() < self.settings.min_order_size.max(5.0)
+            || position.remaining() <= 1e-6
             || position.exit_order_id.is_some()
             || position.exit_order_state == "PREPARING"
         {
@@ -5028,6 +5027,19 @@ impl Runtime {
             .and_then(BookState::best_ask)
             .is_some_and(|ask| entry_price_allowed(position.trade_mode, ask.price))
     }
+}
+
+fn exit_blocked_by_fresh_empty_book(
+    book: Option<&BookState>,
+    market_key: &str,
+    now: f64,
+    max_book_age_seconds: f64,
+) -> bool {
+    book.is_some_and(|b| {
+        b.market_key == market_key
+            && b.age_seconds(now) <= max_book_age_seconds
+            && b.best_bid().is_none()
+    })
 }
 
 fn presign_key(side: &str, token_id: &str, price: &str, size: f64) -> String {
@@ -5168,5 +5180,76 @@ mod journal_tests {
         assert!(!is_order_not_found_error(&json!({
             "error": {"status": 500, "message": "internal server error"}
         })));
+    }
+
+    #[test]
+    fn exit_book_gate_only_blocks_on_fresh_same_market_empty_bid() {
+        use crate::market_data::{BookPayload, BookUpdate, Level};
+
+        let make_book = |market_key: &str, received_epoch: f64, bids: Vec<Level>| {
+            let mut cache = BookCache::default();
+            cache.apply(BookUpdate {
+                venue: "polymarket",
+                market_key: market_key.to_owned(),
+                outcome: "DOWN",
+                token_id: "tok".to_owned(),
+                received_epoch,
+                source_epoch: None,
+                payload: BookPayload::Snapshot {
+                    bids,
+                    asks: vec![Level {
+                        price: 0.35,
+                        size: 10.0,
+                    }],
+                },
+            });
+            cache.get("polymarket", "DOWN").cloned().unwrap()
+        };
+
+        // Missing book must NOT block exit
+        assert!(!exit_blocked_by_fresh_empty_book(None, "m1", 100.0, 2.0));
+
+        // Stale empty book (> 2.0s) must NOT block exit
+        let stale_empty = make_book("m1", 97.0, vec![]);
+        assert!(!exit_blocked_by_fresh_empty_book(
+            Some(&stale_empty),
+            "m1",
+            100.0,
+            2.0
+        ));
+
+        // Different market empty book must NOT block exit
+        let other_market_empty = make_book("m2", 99.5, vec![]);
+        assert!(!exit_blocked_by_fresh_empty_book(
+            Some(&other_market_empty),
+            "m1",
+            100.0,
+            2.0
+        ));
+
+        // Fresh same-market book with a bid must NOT block exit
+        let fresh_with_bid = make_book(
+            "m1",
+            99.5,
+            vec![Level {
+                price: 0.30,
+                size: 10.0,
+            }],
+        );
+        assert!(!exit_blocked_by_fresh_empty_book(
+            Some(&fresh_with_bid),
+            "m1",
+            100.0,
+            2.0
+        ));
+
+        // Fresh same-market book with NO bids DOES defer exit
+        let fresh_empty = make_book("m1", 99.5, vec![]);
+        assert!(exit_blocked_by_fresh_empty_book(
+            Some(&fresh_empty),
+            "m1",
+            100.0,
+            2.0
+        ));
     }
 }

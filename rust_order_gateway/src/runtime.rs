@@ -838,10 +838,18 @@ fn is_exit_terminal(state: &str) -> bool {
         state,
         "ZERO_FILL_CONFIRMED"
             | "PARTIALLY_FILLED_CANCELLED"
+            | "DUST_RESIDUAL_CONFIRMED"
             | "FILLED"
             | "REJECTED"
             | "PREPARATION_FAILED"
     )
+}
+
+fn sellable_shares_lot2(remaining: f64) -> f64 {
+    if !remaining.is_finite() || remaining <= 0.0 {
+        return 0.0;
+    }
+    ((remaining + 1e-12) * 100.0).floor() / 100.0
 }
 
 enum RuntimeMessage {
@@ -947,6 +955,7 @@ async fn initialize_store(path: PathBuf) -> Result<(), String> {
                 source_age_ms REAL, network_delay_ms REAL, api_delay_ms REAL, jitter_ms REAL,
                 order_created_at REAL, order_arrive_at REAL, status TEXT NOT NULL,
                 details_json TEXT NOT NULL DEFAULT '{}');
+             CREATE INDEX IF NOT EXISTS shadow_events_trade_id ON shadow_events(trade_id, id);
              CREATE TABLE IF NOT EXISTS live_order_intents (
                 intent_id TEXT PRIMARY KEY, trade_id INTEGER NOT NULL, market_key TEXT NOT NULL,
                 condition_id TEXT, asset_id TEXT NOT NULL, side TEXT NOT NULL, order_type TEXT NOT NULL,
@@ -968,6 +977,7 @@ async fn initialize_store(path: PathBuf) -> Result<(), String> {
              CREATE TABLE IF NOT EXISTS runtime_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, event_at TEXT NOT NULL,
                 event_type TEXT NOT NULL, market_key TEXT, venue TEXT, details_json TEXT NOT NULL DEFAULT '{}');
+             CREATE INDEX IF NOT EXISTS runtime_events_type_id ON runtime_events(event_type, id);
              CREATE TABLE IF NOT EXISTS market_resolutions (
                 market_key TEXT PRIMARY KEY, condition_id TEXT, winning_asset_id TEXT NOT NULL, resolved_at TEXT NOT NULL);"
         ).map_err(|e| format!("initialize Rust live schema: {e}"))
@@ -1912,9 +1922,10 @@ struct Runtime {
     last_reconcile_poll: HashMap<(i64, String), f64>,
     discovering: HashSet<(i64, String)>,
     last_discovery_poll: HashMap<(i64, String), f64>,
-    presigned: HashMap<String, (Value, f64)>,
-    presign_inflight: HashSet<String>,
+    presigned: HashMap<String, std::collections::VecDeque<(Value, f64)>>,
+    presign_inflight: HashMap<String, usize>,
     presign_last_refresh: HashMap<String, f64>,
+    presign_semaphore: Arc<tokio::sync::Semaphore>,
     last_resolution_poll: HashMap<i64, f64>,
     strategy_inflight: bool,
     pending_strategy_feature: Option<(String, Value)>,
@@ -1981,8 +1992,9 @@ pub async fn run(engine: Arc<Engine>, mut user_rx: mpsc::Receiver<Value>) -> Res
         discovering: HashSet::new(),
         last_discovery_poll: HashMap::new(),
         presigned: HashMap::new(),
-        presign_inflight: HashSet::new(),
+        presign_inflight: HashMap::new(),
         presign_last_refresh: HashMap::new(),
+        presign_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         last_resolution_poll: HashMap::new(),
         strategy_inflight: false,
         pending_strategy_feature: None,
@@ -2629,6 +2641,18 @@ impl Runtime {
         self.next_trade_id += 1;
         position.trade_id = trade_id;
         let cached = self.take_presigned("BUY", &position.token_id, &price, size);
+        if cached.is_some() {
+            // Immediately refill the consumed slot in the background so consecutive
+            // signals at the same price still hit the dual-slot presign pool.
+            self.queue_presign(
+                "BUY",
+                market_key,
+                &position.token_id,
+                price.clone(),
+                size,
+                meta.tick_size.clone(),
+            );
+        }
         if let Some(handle) = cached.and_then(|order| {
             order
                 .get("handle")
@@ -2941,7 +2965,34 @@ impl Runtime {
             self.positions.insert(trade_id, position);
             return;
         }
-        if position.remaining() <= 1e-6 {
+        if sellable_shares_lot2(position.remaining()) <= 0.0 {
+            position.exit_triggered = false;
+            position.exit_order_state = "DUST_RESIDUAL_CONFIRMED".into();
+            eprintln!(
+                "RUST_EXIT_DUST_RESIDUAL trade_id={trade_id} market={} remaining={:.6} exit_filled={:.6}; skipping further sells",
+                position.market_key,
+                position.remaining(),
+                position.exit_filled
+            );
+            self.positions.insert(trade_id, position.clone());
+            let persist_pos = position.clone();
+            let _ = self.order_journal.enqueue(move |db| {
+                let _ = db.transaction().and_then(|tx| {
+                    let _ = write_position(&tx, &persist_pos);
+                    tx.commit()
+                });
+            });
+            self.spawn_record_event(
+                position.market_key.clone(),
+                Some(trade_id),
+                "EXIT",
+                "EXIT_DUST_RESIDUAL",
+                json!({
+                    "remaining_shares": position.remaining(),
+                    "exit_filled": position.exit_filled,
+                    "reason": "below_lot_size_scale_2_minimum_0.01"
+                }),
+            );
             return;
         }
         if exit_blocked_by_fresh_empty_book(
@@ -3617,19 +3668,16 @@ impl Runtime {
                 "RUST_USER_WS_ORDER_POSITION_SAVE_FAILED trade_id={trade_id} order_id={order_id} error={error}"
             );
         }
-        let _ = record_event(
-            self.db_path.clone(),
-            self.run_id.clone(),
+        self.spawn_record_event(
             position.market_key.clone(),
             Some(trade_id),
-            phase.clone(),
-            "LIVE_ORDER_WS_ACCEPTED".into(),
+            &phase,
+            "LIVE_ORDER_WS_ACCEPTED",
             json!({
                 "order_id":order_id,"message_type":message_type,"status":status,
                 "exchange_timestamp":exchange_at,"ws_received_at_epoch":received
             }),
-        )
-        .await;
+        );
         eprintln!(
             "RUST_USER_WS_ORDER_ATTACHED trade_id={trade_id} phase={phase} order_id={order_id} status={status} ws_to_attach_ms={:.3}",
             ((epoch_seconds() - received).max(0.0)) * 1000.0
@@ -4209,13 +4257,11 @@ impl Runtime {
                             }
                             self.positions.insert(trade_id, position.clone());
                             let _ = save_position(self.db_path.clone(), position.clone()).await;
-                            let _ = record_event(
-                                self.db_path.clone(),
-                                self.run_id.clone(),
+                            self.spawn_record_event(
                                 position.market_key.clone(),
                                 Some(trade_id),
-                                phase.clone(),
-                                "LIVE_ORDER_ACCEPTED".into(),
+                                &phase,
+                                "LIVE_ORDER_ACCEPTED",
                                 json!({
                                     "source":"POST_RESPONSE",
                                     "accepted":true,
@@ -4223,8 +4269,7 @@ impl Runtime {
                                     "fill_accounting":"USER_WS_TRADE_THEN_REST_RECONCILIATION",
                                     "reply":reply
                                 }),
-                            )
-                            .await;
+                            );
                             self.apply_user_ws_fill(
                                 trade_id,
                                 &phase,
@@ -4491,14 +4536,29 @@ impl Runtime {
                 side,
                 result,
             } => {
-                self.presign_inflight.remove(&key);
+                if let Some(count) = self.presign_inflight.get_mut(&key) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.presign_inflight.remove(&key);
+                    }
+                }
                 match result {
                     Ok(prepared) => {
-                        let expires = epoch_seconds() + 14.0;
-                        self.presigned.insert(key.clone(), (prepared, expires));
+                        let now = epoch_seconds();
+                        let expires = now + 14.0;
+                        let slots = self.presigned.entry(key.clone()).or_default();
+                        slots.retain(|(_, exp)| *exp > now);
+                        slots.push_back((prepared, expires));
+                        while slots.len() > 2 {
+                            slots.pop_front();
+                        }
                         eprintln!(
-                            "RUST_PRESIGN_READY side={} token={} price={} size={:.6} ttl_ms=14000",
-                            side, token_id, price, size
+                            "RUST_PRESIGN_READY side={} token={} price={} size={:.6} slots={} ttl_ms=14000",
+                            side,
+                            token_id,
+                            price,
+                            size,
+                            slots.len()
                         );
                     }
                     Err(error) => eprintln!(
@@ -4791,10 +4851,15 @@ impl Runtime {
                 }
             }
         }
-        let _=record_event(self.db_path.clone(),self.run_id.clone(),position.market_key.clone(),Some(trade_id),phase.to_owned(),
-            "LIVE_ORDER_RECONCILED".into(),json!({"order_id":order_id,"order_status":status,
+        self.spawn_record_event(
+            position.market_key.clone(),
+            Some(trade_id),
+            phase,
+            "LIVE_ORDER_RECONCILED",
+            json!({"order_id":order_id,"order_status":status,
                 "size_matched":reported,"trade_fill_shares":filled_qty,"trade_fill_notional":notional,
-                "query_complete":data.complete,"position_remaining":position.remaining()})).await;
+                "query_complete":data.complete,"position_remaining":position.remaining()}),
+        );
         self.positions.insert(trade_id, position.clone());
         let _ = save_position(self.db_path.clone(), position.clone()).await;
         if position.status == "OPEN" && position.exit_triggered {
@@ -4819,7 +4884,10 @@ impl Runtime {
             }
         }
         let ids = self.positions.keys().copied().collect::<Vec<_>>();
-        self.presigned.retain(|_, (_, expires)| *expires > now);
+        self.presigned.retain(|_, slots| {
+            slots.retain(|(_, expires)| *expires > now);
+            !slots.is_empty()
+        });
         self.presign_last_refresh
             .retain(|_, refreshed_at| now - *refreshed_at < 3.0);
         for trade_id in ids {
@@ -5101,8 +5169,13 @@ impl Runtime {
                     winner.clone(),
                 )
                 .await;
-                let _=record_event(self.db_path.clone(),self.run_id.clone(),position.market_key.clone(),Some(trade_id),
-                    "SETTLEMENT".into(),"SETTLED".into(),json!({"winning_asset_id":winner,"payout":position.settlement_payout,"net_pnl":position.net_pnl})).await;
+                self.spawn_record_event(
+                    position.market_key.clone(),
+                    Some(trade_id),
+                    "SETTLEMENT",
+                    "SETTLED",
+                    json!({"winning_asset_id":winner,"payout":position.settlement_payout,"net_pnl":position.net_pnl}),
+                );
                 self.positions.insert(trade_id, position.clone());
                 let _ = save_position(self.db_path.clone(), position).await;
             }
@@ -5172,7 +5245,7 @@ impl Runtime {
         };
         if position.trade_mode.skips_exits()
             || position.status != "OPEN"
-            || position.remaining() <= 1e-6
+            || sellable_shares_lot2(position.remaining()) <= 0.0
             || position.exit_order_id.is_some()
             || position.exit_order_state == "PREPARING"
         {
@@ -5203,49 +5276,76 @@ impl Runtime {
         size: f64,
         tick_size: String,
     ) {
+        const TARGET_SLOTS: usize = 2;
         let key = presign_key(side, token_id, &price, size);
         let now = epoch_seconds();
-        if self
+        let fresh_count = self
             .presigned
             .get(&key)
-            .is_some_and(|(_, expires)| *expires > now + 3.0)
-            || self.presign_inflight.contains(&key)
-            || (side == "BUY" && self.presign_inflight.len() >= 32)
-            || now - self.presign_last_refresh.get(&key).copied().unwrap_or(0.0) < 0.5
+            .map(|slots| slots.iter().filter(|(_, exp)| *exp > now + 3.0).count())
+            .unwrap_or(0);
+        let inflight_for_key = self.presign_inflight.get(&key).copied().unwrap_or(0);
+        let total_inflight: usize = self.presign_inflight.values().sum();
+        if fresh_count + inflight_for_key >= TARGET_SLOTS
+            || (side == "BUY" && total_inflight >= 32)
+            || (fresh_count > 0
+                && now - self.presign_last_refresh.get(&key).copied().unwrap_or(0.0) < 0.25)
         {
             return;
         }
-        self.presign_inflight.insert(key.clone());
+        let needed = (TARGET_SLOTS - (fresh_count + inflight_for_key)).min(
+            if side == "BUY" {
+                32usize.saturating_sub(total_inflight)
+            } else {
+                TARGET_SLOTS
+            },
+        );
+        if needed == 0 {
+            return;
+        }
+        *self.presign_inflight.entry(key.clone()).or_insert(0) += needed;
         self.presign_last_refresh.insert(key.clone(), now);
-        let engine = Arc::clone(&self.engine);
-        let tx = self.tx.clone();
-        let market_key = market_key.to_owned();
-        let token_id = token_id.to_owned();
-        let side = side.to_owned();
-        let key_for_task = key.clone();
-        let price_for_task = price.clone();
-        tokio::spawn(async move {
-            let request = json!({"token_id":token_id,"side":side,"price":price_for_task,
-                "size":format!("{size:.6}"),"order_type":if side=="BUY"{"GTC"}else{"FAK"},
-                "post_only":false,"tick_size":tick_size,"handle_ttl_seconds":15.0});
-            let result = match timeout(Duration::from_secs(8), engine.prepare_limit(&request)).await
-            {
-                Ok(Ok(value)) => Ok(value),
-                Ok(Err(error)) => Err(error_message(&error)),
-                Err(_) => Err("pre-sign operation timed out".into()),
-            };
-            let _ = tx
-                .send(RuntimeMessage::PoolReady {
-                    key: key_for_task,
-                    token_id,
-                    price: price_for_task,
-                    size,
-                    side: side.clone(),
-                    result,
-                })
-                .await;
-            let _ = market_key;
-        });
+        for _ in 0..needed {
+            let engine = Arc::clone(&self.engine);
+            let semaphore = Arc::clone(&self.presign_semaphore);
+            let tx = self.tx.clone();
+            let market_key = market_key.to_owned();
+            let token_id = token_id.to_owned();
+            let side = side.to_owned();
+            let key_for_task = key.clone();
+            let price_for_task = price.clone();
+            let tick_size = tick_size.clone();
+            tokio::spawn(async move {
+                // Serialize ECDSA presigns and yield 1ms between signs so bursts
+                // on market open or price jumps cannot starve the 2-vCPU WS hot path.
+                let _permit = match semaphore.acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                };
+                let request = json!({"token_id":token_id,"side":side,"price":price_for_task,
+                    "size":format!("{size:.6}"),"order_type":if side=="BUY"{"GTC"}else{"FAK"},
+                    "post_only":false,"tick_size":tick_size,"handle_ttl_seconds":15.0});
+                let result =
+                    match timeout(Duration::from_secs(8), engine.prepare_limit(&request)).await {
+                        Ok(Ok(value)) => Ok(value),
+                        Ok(Err(error)) => Err(error_message(&error)),
+                        Err(_) => Err("pre-sign operation timed out".into()),
+                    };
+                sleep(Duration::from_millis(1)).await;
+                drop(_permit);
+                let _ = tx
+                    .send(RuntimeMessage::PoolReady {
+                        key: key_for_task,
+                        token_id,
+                        price: price_for_task,
+                        size,
+                        side: side.clone(),
+                        result,
+                    })
+                    .await;
+                let _ = market_key;
+            });
+        }
     }
 
     fn take_presigned(
@@ -5256,9 +5356,36 @@ impl Runtime {
         size: f64,
     ) -> Option<Value> {
         let key = presign_key(side, token_id, price, size);
-        self.presigned
-            .remove(&key)
-            .and_then(|(value, expires)| (expires > epoch_seconds()).then_some(value))
+        let now = epoch_seconds();
+        let slots = self.presigned.get_mut(&key)?;
+        while let Some((value, expires)) = slots.pop_front() {
+            if expires > now {
+                if slots.is_empty() {
+                    self.presigned.remove(&key);
+                }
+                return Some(value);
+            }
+        }
+        self.presigned.remove(&key);
+        None
+    }
+
+    fn spawn_record_event(
+        &self,
+        market_key: String,
+        trade_id: Option<i64>,
+        phase: &str,
+        status: &str,
+        details: Value,
+    ) {
+        let db_path = self.db_path.clone();
+        let run_id = self.run_id.clone();
+        let phase = phase.to_owned();
+        let status = status.to_owned();
+        tokio::spawn(async move {
+            let _ = record_event(db_path, run_id, market_key, trade_id, phase, status, details)
+                .await;
+        });
     }
 
     fn entry_price_floor_passes(&self, position: &Position) -> bool {
@@ -5498,5 +5625,17 @@ mod journal_tests {
             100.0,
             2.0
         ));
+    }
+
+    #[test]
+    fn sellable_shares_lot2_filters_sub_cent_dust_residuals() {
+        assert_eq!(sellable_shares_lot2(4.998462), 4.99);
+        assert_eq!(sellable_shares_lot2(5.0), 5.0);
+        assert_eq!(sellable_shares_lot2(0.01), 0.01);
+        assert_eq!(sellable_shares_lot2(0.009999), 0.0);
+        assert_eq!(sellable_shares_lot2(0.008462), 0.0);
+        assert_eq!(sellable_shares_lot2(0.0), 0.0);
+        assert_eq!(sellable_shares_lot2(-1.0), 0.0);
+        assert_eq!(sellable_shares_lot2(f64::NAN), 0.0);
     }
 }
